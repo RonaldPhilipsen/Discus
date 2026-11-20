@@ -106,3 +106,25 @@ fn charges_do_not_count_with_a_memory_source() {
     s.release(50_000);
     assert_eq!(s.estimate(), 0);
 }
+
+#[test]
+fn apply_stores_a_newer_entry_over_the_budget() {
+    let clock = Arc::new(ManualClock::new(0));
+    let cfg = StoreConfig {
+        shards: 1,
+        max_memory: 5_000,
+        ..StoreConfig::default()
+    };
+    let s = Store::new(cfg, clock.clone());
+    for i in 0..4u64 {
+        clock.advance(1);
+        s.write(0, format!("k{i}").as_bytes(), Version::zero(), |slot| {
+            slot.set(Some(entry(1_000)))
+        });
+    }
+    let mut newer = entry(2_000);
+    newer.version = Version::new(discus_store::NTP64(1), discus_store::NodeId::from_u128(1));
+    assert!(s.apply(0, b"replica", newer));
+    assert!(s.read(0, b"replica", |e| e.is_some()));
+    assert_eq!(s.evictions(), 0);
+}

@@ -563,7 +563,9 @@ impl Store {
     /// tombstone or not. The entry keeps its own version and deadline. An entry that is already
     /// expired is not stored. If it is newer than a local entry, a tombstone with its version
     /// replaces that entry: a write with a deadline in the past is a delete, and the older value
-    /// must not stay. Returns true when the entry or the tombstone was stored.
+    /// must not stay. The memory budget does not gate it: a replica copy follows its primary, as
+    /// Valkey's `replica-ignore-maxmemory yes`. Returns true when the entry or the tombstone was
+    /// stored.
     pub fn apply(&self, db: u32, key: &[u8], mut entry: Entry) -> bool {
         let now = self.clock.now_ms();
         if entry.is_expired(now) {
@@ -573,52 +575,29 @@ impl Store {
         let tomb = entry.tombstone;
         let size = estimate_size(key, &entry);
         let shard = &self.shards[self.shard_index(key)];
-        // One lookup under the lock serves the common case: a newer live entry that fits the
-        // budget replaces the live entry in place. Only a stored entry that needs room drops the
-        // lock, because `reserve` can evict from any shard.
-        {
-            let mut guard = shard.inner.write();
-            let mut old = 0;
-            if let Some(d) = guard.get_mut(db) {
-                if let Some(cur) = d.map.get_mut(key) {
-                    // An expired entry still refuses an older version, or a late copy would
-                    // bring back a value that a newer write replaced before it expired.
-                    if cur.version >= entry.version {
-                        return false;
-                    }
-                    old = estimate_size(key, cur);
-                    let fits =
-                        self.used_memory() + size.saturating_sub(old) <= self.config.max_memory;
-                    if !tomb && !cur.tombstone && fits {
-                        self.adjust_used(old, size);
-                        d.deadlines.remove(cur.expires_at_ms);
-                        d.deadlines.add(entry.expires_at_ms);
-                        *cur = entry;
-                        return true;
-                    }
-                }
-            }
-            if tomb || self.used_memory() + size.saturating_sub(old) <= self.config.max_memory {
-                self.replace(&mut guard, db, key, entry);
-                drop(guard);
-                if tomb {
-                    self.enforce_reserve();
-                }
-                return true;
-            }
-        }
-        if self.reserve(size) == crate::Admit::TooLarge {
-            return false;
-        }
         let mut guard = shard.inner.write();
-        if guard
-            .get(db)
-            .and_then(|d| d.map.get(key))
-            .is_some_and(|cur| cur.version >= entry.version)
-        {
-            return false;
+        if let Some(d) = guard.get_mut(db) {
+            if let Some(cur) = d.map.get_mut(key) {
+                // An expired entry still refuses an older version, or a late copy would
+                // bring back a value that a newer write replaced before it expired.
+                if cur.version >= entry.version {
+                    return false;
+                }
+                if !tomb && !cur.tombstone {
+                    let old = estimate_size(key, cur);
+                    self.adjust_used(old, size);
+                    d.deadlines.remove(cur.expires_at_ms);
+                    d.deadlines.add(entry.expires_at_ms);
+                    *cur = entry;
+                    return true;
+                }
+            }
         }
         self.replace(&mut guard, db, key, entry);
+        drop(guard);
+        if tomb {
+            self.enforce_reserve();
+        }
         true
     }
 
