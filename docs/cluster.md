@@ -266,9 +266,9 @@ Follow these rules:
   start of a node. Otherwise the kubelet restarts the pod during its handoff, and the next start
   begins the handoff again. The worst start is the store budget divided by
   `--handoff-rate-bytes`, plus `--bootstrap-deadline-ms`, plus `--counter-settle-timeout-ms`.
-  With a 2 Gi memory limit and the defaults, that is 1.5 GiB / 32 MiB/s = 48 s, plus 10 s, plus
-  45 s, which is 103 s. The example above gives 300 s. For a 16 Gi limit, the worst start is
-  439 s, so give it about 900 s. The chart sets this budget in `probes.startup`.
+  With a 2 Gi memory limit and the defaults, that is 1.2 GiB / 32 MiB/s = 38 s, plus 10 s, plus
+  45 s, which is 93 s. The example above gives 300 s. For a 16 Gi limit, the worst start is
+  362 s, so give it about 750 s. The chart sets this budget in `probes.startup`.
 - The service account `discus` needs the Role of the cluster lease above.
 - Mount the node certificate at `/tls`, for example from a cert-manager `Certificate` with the URI
   SAN `spiffe://cluster.local/ns/<namespace>/sa/discus`. Set `--cluster-san` to the same value.
@@ -363,9 +363,9 @@ cluster DNS. A client outside the pod network uses the Service on port 6379.
 ### Memory budget
 
 If you do not set `--max-memory`, the node reads the memory limit of the container from the
-cgroup. The budget is then 75% of that limit. Connections, replication, and the allocator use the
-remaining 25%. If the container has no memory limit, the budget is 1 GiB. The node logs its budget
-at startup in the field `max_memory`.
+cgroup. The budget is then 60% of that limit. The binary, the stacks, connections, replication,
+and the allocator use the remaining 40%. If the container has no memory limit, the budget is
+1 GiB. The node logs its budget at startup in the field `max_memory`.
 
 ### CPU limits
 

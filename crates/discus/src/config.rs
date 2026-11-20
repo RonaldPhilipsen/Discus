@@ -124,7 +124,7 @@ pub struct Config {
     /// Number of store shards.
     #[arg(long, default_value_t = 256)]
     pub shards: usize,
-    /// Memory budget in bytes. Default: 75% of the container memory limit, or 1 GiB without a
+    /// Memory budget in bytes. Default: 60% of the container memory limit, or 1 GiB without a
     /// limit.
     #[arg(long, default_value_t = default_max_memory(), hide_default_value = true)]
     pub max_memory: u64,
@@ -817,10 +817,12 @@ fn default_max_memory() -> u64 {
     budget_for_limit(limit)
 }
 
-/// The rest of the limit is for what the budget does not count: connection buffers, replication,
-/// and allocator overhead. Past the limit, the kernel kills the process.
+/// The rest of the limit is for what the budget does not count: the binary, stacks, connection
+/// buffers, and allocator overhead. Under a write burst with eviction, resident memory measured
+/// 1.3 to 1.6 times the live heap, so 75% was not enough. Past the limit, the kernel kills the
+/// process.
 fn budget_for_limit(limit: Option<u64>) -> u64 {
-    limit.map_or(1 << 30, |bytes| bytes / 4 * 3)
+    limit.map_or(1 << 30, |bytes| (u128::from(bytes) * 3 / 5) as u64)
 }
 
 fn parse_weight(s: &str) -> Result<f64, String> {
@@ -861,8 +863,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_budget_is_three_quarters_of_the_limit() {
-        assert_eq!(budget_for_limit(Some(4 << 30)), 3 << 30);
+    fn the_budget_is_sixty_percent_of_the_limit() {
+        assert_eq!(budget_for_limit(Some(5 << 30)), 3 << 30);
+        assert_eq!(budget_for_limit(Some(512 << 20)), 322_122_547);
     }
 
     #[test]

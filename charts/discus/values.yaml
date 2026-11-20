@@ -158,9 +158,9 @@ probes:
   # The kubelet restarts the pod after periodSeconds * failureThreshold seconds, and the next start
   # begins the handoff again. So keep this budget above the worst start:
   #   store budget / settings.handoff.rateBytes + --bootstrap-deadline-ms + --counter-settle-timeout-ms
-  # The store budget is 75% of limits.memory. With the defaults: 1.5 GiB / 32 MiB/s = 48 s, plus
-  # 10 s, plus 45 s, is 103 s. The default budget is 300 s. Raise it with the memory limit. For
-  # a 16 Gi limit, the worst start is 12 GiB / 32 MiB/s + 55 s = 439 s, so set about 900 s.
+  # The store budget is 60% of limits.memory. With the defaults: 1.2 GiB / 32 MiB/s = 38 s, plus
+  # 10 s, plus 45 s, is 93 s. The default budget is 300 s. Raise it with the memory limit. For
+  # a 16 Gi limit, the worst start is 9.6 GiB / 32 MiB/s + 55 s = 362 s, so set about 750 s.
   startup:
     periodSeconds: 5
     failureThreshold: 60
@@ -180,7 +180,7 @@ shutdownTimeoutSeconds: 30
 # Tokio and the Rust standard library read the CPU limit from the cgroup. Without a CPU limit,
 # the node starts one worker thread per host core. A fractional limit rounds down.
 #
-# The memory budget of the store is 75% of limits.memory. Without a memory limit, it is 1 GiB.
+# The memory budget of the store is 60% of limits.memory. Without a memory limit, it is 1 GiB.
 # To set the budget in bytes, add --max-memory to extraArgs.
 resources:
   requests:
