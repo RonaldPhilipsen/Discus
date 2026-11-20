@@ -137,7 +137,7 @@ impl discus_store::Evictor for EvenOnly {
         key.last().is_some_and(|d| d % 2 == 0)
     }
 
-    fn evict(&self, db: u32, key: &bytes::Bytes) -> bool {
+    fn evict(&self, db: u32, key: &bytes::Bytes, _sampled: Version) -> bool {
         self.0.upgrade().is_some_and(|s| s.remove(db, key))
     }
 }
@@ -149,7 +149,24 @@ impl discus_store::Evictor for Refuses {
         true
     }
 
-    fn evict(&self, _db: u32, _key: &bytes::Bytes) -> bool {
+    fn evict(&self, _db: u32, _key: &bytes::Bytes, _sampled: Version) -> bool {
+        false
+    }
+}
+
+type Seen = Arc<parking_lot::Mutex<Vec<(Version, Option<Version>)>>>;
+
+/// Records each version that the store hands over with the version stored then, and refuses.
+struct Records(std::sync::Weak<Store>, Seen);
+
+impl discus_store::Evictor for Records {
+    fn may_evict(&self, _db: u32, _key: &[u8]) -> bool {
+        true
+    }
+
+    fn evict(&self, db: u32, key: &bytes::Bytes, sampled: Version) -> bool {
+        let stored = self.0.upgrade().and_then(|s| s.stored_version(db, key));
+        self.1.lock().push((sampled, stored));
         false
     }
 }
@@ -195,4 +212,32 @@ fn an_evictor_that_refuses_moves_on() {
     assert_eq!(s.reserve(5_000), Admit::Full);
     assert_eq!(s.evictions(), 0);
     assert_eq!(s.len(), 9);
+}
+
+#[test]
+fn the_evictor_gets_the_sampled_version() {
+    let clock = Arc::new(ManualClock::new(0));
+    let cfg = StoreConfig {
+        shards: 2,
+        max_memory: 10_000,
+        ..StoreConfig::default()
+    };
+    let s = Arc::new(Store::new(cfg, clock.clone()));
+    let origin = discus_store::NodeId::from_u128(1);
+    for i in 0..9u64 {
+        clock.advance(1);
+        let stamp = Version::new(discus_store::NTP64(i + 1), origin);
+        s.write(0, format!("k{i}").as_bytes(), stamp, |slot| {
+            slot.set(Some(entry(1_000)))
+        });
+    }
+    let seen = Seen::default();
+    s.set_evictor(Box::new(Records(Arc::downgrade(&s), seen.clone())));
+    assert_eq!(s.reserve(5_000), Admit::Full);
+    let seen = seen.lock();
+    assert!(!seen.is_empty());
+    for (sampled, stored) in seen.iter() {
+        assert_ne!(*sampled, Version::zero());
+        assert_eq!(Some(*sampled), *stored);
+    }
 }

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use crate::Store;
+use crate::{Store, Version};
 
 /// Entries that one eviction step samples from a shard.
 const EVICTION_SAMPLES: usize = 5;
@@ -18,8 +18,10 @@ const EVICTION_SCAN: usize = EVICTION_SAMPLES * 4;
 pub trait Evictor: Send + Sync {
     /// Whether this node can evict `key`. Runs under a shard lock: no store calls.
     fn may_evict(&self, db: u32, key: &[u8]) -> bool;
-    /// Evict `key`. Runs with no store lock held. Returns true when the key is gone.
-    fn evict(&self, db: u32, key: &Bytes) -> bool;
+    /// Evict `key` if its entry still has the version `sampled`. Runs with no store lock held,
+    /// so a write can land after the sample: that newer entry must stay. Returns true when the
+    /// sampled entry is gone.
+    fn evict(&self, db: u32, key: &Bytes, sampled: Version) -> bool;
 }
 
 /// The outcome of asking the store for room.
@@ -87,15 +89,15 @@ impl Store {
             }
             // A random run of buckets, as Valkey samples for eviction.
             let start = fastrand::usize(..guard.num_buckets());
-            let victim: Option<(u32, Bytes)> = guard
+            let victim: Option<(u32, Bytes, Version)> = guard
                 .entries_from(start)
                 .filter(|(_, _, e)| !e.tombstone)
                 .take(EVICTION_SCAN)
                 .filter(|(db, k, _)| evictor.is_none_or(|v| v.may_evict(*db, k)))
                 .take(EVICTION_SAMPLES)
                 .min_by_key(|(_, _, e)| e.last_access_ms)
-                .map(|(db, k, _)| (db, k.clone()));
-            let Some((db, k)) = victim else {
+                .map(|(db, k, e)| (db, k.clone(), e.version));
+            let Some((db, k, version)) = victim else {
                 continue;
             };
             let evicted = match evictor {
@@ -103,7 +105,7 @@ impl Store {
                 Some(v) => {
                     // The evictor writes through the store, which takes this lock again.
                     drop(guard);
-                    v.evict(db, &k)
+                    v.evict(db, &k, version)
                 }
             };
             if evicted {
