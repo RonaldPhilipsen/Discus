@@ -204,7 +204,11 @@ pub fn observe_store_on(metrics: &Metrics, node: &Arc<Node>) {
         evictions: store.evictions(),
         used_memory: store.used_memory(),
         dataset_memory: store.used_memory_dataset(),
-        committed_memory: crate::alloc::committed_bytes(),
+        committed_memory: if crate::alloc::installed() {
+            crate::alloc::committed_bytes()
+        } else {
+            0
+        },
         max_memory,
         keys: store.len() as u64,
     });

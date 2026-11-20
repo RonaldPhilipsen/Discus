@@ -133,8 +133,8 @@ and 100.
 | `discus.keyspace.hits` | counter | none | Reads that found a live key. |
 | `discus.keyspace.misses` | counter | none | Reads that found no live key. |
 | `discus.evictions` | counter | none | Keys evicted under memory pressure. |
-| `discus.memory.used` | gauge (bytes) | none | Live heap bytes of the process. Without the counting allocator, the store estimate. |
-| `discus.memory.dataset` | gauge (bytes) | none | Estimated bytes of the stored entries, tombstones, and hints. |
+| `discus.memory.used` | gauge (bytes) | none | Live heap bytes of the process. Without the counting allocator, it is the store estimate. |
+| `discus.memory.dataset` | gauge (bytes) | none | Estimated bytes of the stored entries and tombstones. |
 | `discus.memory.committed` | gauge (bytes) | none | Bytes that the allocator holds from the operating system. |
 | `discus.memory.limit` | gauge (bytes) | none | The memory budget, `--max-memory`. |
 | `discus.keys` | gauge | none | Stored keys. |

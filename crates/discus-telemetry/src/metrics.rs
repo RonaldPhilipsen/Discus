@@ -245,13 +245,13 @@ impl Metrics {
         };
         store_gauge(
             "discus.memory.used",
-            "Live heap bytes of the process. Without the counting allocator, the store estimate.",
+            "Live heap bytes of the process. Without the counting allocator, it is the store estimate.",
             "By",
             |s| s.used_memory,
         );
         store_gauge(
             "discus.memory.dataset",
-            "Estimated bytes of the stored entries, tombstones and hints",
+            "Estimated bytes of the stored entries and tombstones",
             "By",
             |s| s.dataset_memory,
         );
