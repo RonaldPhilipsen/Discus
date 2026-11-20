@@ -103,8 +103,17 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+// libmimalloc-sys exports no constant for it. The index is the same in mimalloc v2 and v3.
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
 /// Marks that `Counting` is the global allocator, so `live_bytes` can be trusted.
+///
+/// It also makes mimalloc return freed pages to the system at once. The default delay of one
+/// second lets resident memory run far past the live heap under a write burst, and the cgroup
+/// limit sees resident memory.
 pub fn install() {
+    // SAFETY: mi_option_set only stores the value. mimalloc reads it on each purge.
+    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
     INSTALLED.store(true, Relaxed);
 }
 
