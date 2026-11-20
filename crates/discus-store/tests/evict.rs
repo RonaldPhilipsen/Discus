@@ -57,3 +57,50 @@ fn reserve_on_an_empty_store_does_not_loop() {
     let s = Store::new(cfg, clock);
     assert_eq!(s.reserve(9_000), Admit::Ok);
 }
+
+fn sourced(base: u64, max: u64) -> Arc<Store> {
+    let cfg = StoreConfig {
+        shards: 1,
+        max_memory: max,
+        ..StoreConfig::default()
+    };
+    let s = Arc::new(Store::new(cfg, Arc::new(ManualClock::new(0))));
+    let weak = Arc::downgrade(&s);
+    s.set_memory_source(Box::new(move || {
+        base + weak.upgrade().map_or(0, |s| s.used_memory_dataset())
+    }));
+    s
+}
+
+#[test]
+fn a_memory_source_drives_eviction() {
+    let s = sourced(6_000, 10_000);
+    for i in 0..10u64 {
+        s.write(0, format!("k{i}").as_bytes(), Version::zero(), |slot| {
+            slot.set(Some(entry(1_000)))
+        });
+    }
+    assert_eq!(s.reserve(500), Admit::Ok);
+    assert!(s.used_memory_dataset() + 6_000 + 500 <= 10_000);
+}
+
+#[test]
+fn reserve_returns_full_when_nothing_can_be_evicted() {
+    let s = sourced(20_000, 10_000);
+    for i in 0..3u64 {
+        s.write(0, format!("k{i}").as_bytes(), Version::zero(), |slot| {
+            slot.set(Some(entry(100)))
+        });
+    }
+    assert_eq!(s.reserve(100), Admit::Full);
+    assert_eq!(s.len(), 0);
+}
+
+#[test]
+fn charges_do_not_count_with_a_memory_source() {
+    let s = Store::new(StoreConfig::default(), Arc::new(ManualClock::new(0)));
+    s.set_memory_source(Box::new(|| 1_000));
+    s.charge(50_000);
+    assert_eq!(s.used_memory(), 1_000);
+    assert!(s.estimate() >= 50_000);
+}

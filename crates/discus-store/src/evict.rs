@@ -15,6 +15,8 @@ pub enum Admit {
     Ok,
     /// The request alone is larger than the whole memory budget.
     TooLarge,
+    /// Nothing more could be freed and the memory is still over the budget.
+    Full,
 }
 
 impl Store {
@@ -41,7 +43,11 @@ impl Store {
                 break;
             }
         }
-        Admit::Ok
+        if self.used_memory() + bytes > max {
+            Admit::Full
+        } else {
+            Admit::Ok
+        }
     }
 
     /// Evict the oldest of a small sample of live entries, of any database, from the next shard

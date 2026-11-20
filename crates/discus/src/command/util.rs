@@ -82,7 +82,7 @@ pub fn admit(node: &Node, bytes: usize) -> Result<(), CommandError> {
         .store
         .reserve(bytes as u64 + discus_store::entry::ENTRY_OVERHEAD)
     {
-        discus_store::Admit::Ok => Ok(()),
+        discus_store::Admit::Ok | discus_store::Admit::Full => Ok(()),
         discus_store::Admit::TooLarge => Err(CommandError::Custom(
             "OOM value larger than maxmemory".into(),
         )),
