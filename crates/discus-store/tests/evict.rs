@@ -128,3 +128,71 @@ fn apply_stores_a_newer_entry_over_the_budget() {
     assert!(s.read(0, b"replica", |e| e.is_some()));
     assert_eq!(s.evictions(), 0);
 }
+
+/// Refuses keys that end in an odd digit and removes the others with no tombstone.
+struct EvenOnly(std::sync::Weak<Store>);
+
+impl discus_store::Evictor for EvenOnly {
+    fn may_evict(&self, _db: u32, key: &[u8]) -> bool {
+        key.last().is_some_and(|d| d % 2 == 0)
+    }
+
+    fn evict(&self, db: u32, key: &bytes::Bytes) -> bool {
+        self.0.upgrade().is_some_and(|s| s.remove(db, key))
+    }
+}
+
+struct Refuses;
+
+impl discus_store::Evictor for Refuses {
+    fn may_evict(&self, _db: u32, _key: &[u8]) -> bool {
+        true
+    }
+
+    fn evict(&self, _db: u32, _key: &bytes::Bytes) -> bool {
+        false
+    }
+}
+
+fn filled(shards: usize, max: u64, keys: u64) -> Arc<Store> {
+    let clock = Arc::new(ManualClock::new(0));
+    let cfg = StoreConfig {
+        shards,
+        max_memory: max,
+        ..StoreConfig::default()
+    };
+    let s = Arc::new(Store::new(cfg, clock.clone()));
+    for i in 0..keys {
+        clock.advance(1);
+        s.write(0, format!("k{i}").as_bytes(), Version::zero(), |slot| {
+            slot.set(Some(entry(1_000)))
+        });
+    }
+    s
+}
+
+#[test]
+fn the_evictor_filters_the_sample() {
+    let s = filled(2, 20_000, 18);
+    s.set_evictor(Box::new(EvenOnly(Arc::downgrade(&s))));
+    assert_eq!(s.reserve(5_000), Admit::Ok);
+    assert!(s.evictions() >= 3);
+    for i in 0..18u64 {
+        let key = format!("k{i}");
+        if i % 2 == 1 {
+            assert!(
+                s.read(0, key.as_bytes(), |e| e.is_some()),
+                "{key} was evicted"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_evictor_that_refuses_moves_on() {
+    let s = filled(4, 10_000, 9);
+    s.set_evictor(Box::new(Refuses));
+    assert_eq!(s.reserve(5_000), Admit::Full);
+    assert_eq!(s.evictions(), 0);
+    assert_eq!(s.len(), 9);
+}

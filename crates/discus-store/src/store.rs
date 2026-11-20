@@ -326,6 +326,7 @@ pub struct Store {
     pub(crate) evict_shard: AtomicUsize,
     pub(crate) evicted: AtomicU64,
     pub(crate) pressure: OnceLock<Pressure>,
+    pub(crate) evictor: OnceLock<Box<dyn crate::evict::Evictor>>,
     memory_source: OnceLock<MemorySource>,
 }
 
@@ -352,8 +353,13 @@ impl Store {
             evict_shard: AtomicUsize::new(0),
             evicted: AtomicU64::new(0),
             pressure: OnceLock::new(),
+            evictor: OnceLock::new(),
             memory_source: OnceLock::new(),
         }
+    }
+
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
     }
 
     pub fn now_ms(&self) -> u64 {

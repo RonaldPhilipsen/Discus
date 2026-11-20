@@ -191,6 +191,11 @@ impl Replicator {
         node.store.set_pressure(Box::new(move |want| {
             weak.upgrade().map_or(0, |r| r.free_hints(want))
         }));
+        // A primary eviction tombstones and queues the key here, so the replicas delete it too.
+        node.store
+            .set_evictor(Box::new(crate::evictor::NodeEvictor {
+                node: Arc::downgrade(node),
+            }));
         replicator
     }
 

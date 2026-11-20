@@ -17,7 +17,7 @@ pub mod zset;
 pub use discus_placement::clock::{self, Clock, SystemClock};
 pub use discus_placement::{NodeId, Version, NTP64};
 pub use entry::{estimate_size, Entry};
-pub use evict::Admit;
+pub use evict::{Admit, Evictor};
 pub use glob::glob_match;
 pub use rank::rank_range;
 pub use store::{

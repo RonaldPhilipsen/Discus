@@ -9,6 +9,19 @@ use crate::Store;
 /// Entries that one eviction step samples from a shard.
 const EVICTION_SAMPLES: usize = 5;
 
+/// Live entries that one eviction step reads to find its sample. With an evictor that refuses
+/// some keys, the sample can come out smaller, but the step stays bounded under the shard lock.
+const EVICTION_SCAN: usize = EVICTION_SAMPLES * 4;
+
+/// Decides which keys this node may evict and how. Without one the store removes the sampled
+/// entry itself.
+pub trait Evictor: Send + Sync {
+    /// Whether this node can evict `key`. Runs under a shard lock: no store calls.
+    fn may_evict(&self, db: u32, key: &[u8]) -> bool;
+    /// Evict `key`. Runs with no store lock held. Returns true when the key is gone.
+    fn evict(&self, db: u32, key: &Bytes) -> bool;
+}
+
 /// The outcome of asking the store for room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
@@ -60,10 +73,11 @@ impl Store {
     }
 
     /// Evict the oldest of a small sample of live entries, of any database, from the next shard
-    /// that has one.
-    /// Tombstones are never sampled. Returns false when the store holds no live entry.
+    /// that has one. Tombstones are never sampled, and with an evictor only the entries that
+    /// it may evict are. Returns false when no shard gave an entry that was evicted.
     pub fn evict_one(&self) -> bool {
         let n = self.shards.len();
+        let evictor = self.evictor.get();
         let first = self.evict_shard.fetch_add(1, Ordering::Relaxed);
         for offset in 0..n {
             let shard = &self.shards[(first + offset) % n];
@@ -76,17 +90,33 @@ impl Store {
             let victim: Option<(u32, Bytes)> = guard
                 .entries_from(start)
                 .filter(|(_, _, e)| !e.tombstone)
+                .take(EVICTION_SCAN)
+                .filter(|(db, k, _)| evictor.is_none_or(|v| v.may_evict(*db, k)))
                 .take(EVICTION_SAMPLES)
                 .min_by_key(|(_, _, e)| e.last_access_ms)
                 .map(|(db, k, _)| (db, k.clone()));
-            if let Some((db, k)) = victim {
-                if self.take(&mut guard, db, &k).is_some() {
-                    self.evicted.fetch_add(1, Ordering::Relaxed);
-                    return true;
+            let Some((db, k)) = victim else {
+                continue;
+            };
+            let evicted = match evictor {
+                None => self.take(&mut guard, db, &k).is_some(),
+                Some(v) => {
+                    // The evictor writes through the store, which takes this lock again.
+                    drop(guard);
+                    v.evict(db, &k)
                 }
+            };
+            if evicted {
+                self.evicted.fetch_add(1, Ordering::Relaxed);
+                return true;
             }
         }
         false
+    }
+
+    /// Set the evictor. Only the first call has an effect.
+    pub fn set_evictor(&self, e: Box<dyn Evictor>) {
+        let _ = self.evictor.set(e);
     }
 
     /// Total entries evicted for memory since start.
