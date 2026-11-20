@@ -1,82 +1,68 @@
 //! Live heap byte count taken from the global allocator.
 //!
 //! Eviction needs the real heap size, and a per-entry estimate misses allocator overhead and
-//! fragmentation. A shared atomic on every allocation would bounce one cache line between all
-//! cores, so each thread adds to its own padded stripe and moves the sum to the global counter
-//! only after it passes `FLUSH` bytes.
+//! fragmentation. Any shared atomic update on every allocation costs a locked instruction, which
+//! showed as a large share of the CPU profile. So each thread keeps a plain thread-local count and
+//! adds it to the global counter only when it passes `FLUSH` bytes in either direction.
+//!
+//! A thread that exits loses its pending count, up to `FLUSH` bytes in either direction. Flushing
+//! on exit needs a thread-local destructor, and a destructor is not safe inside the allocator: it
+//! can run after other thread-locals are gone and can itself allocate. Tokio keeps its worker
+//! threads for the whole process, and blocking threads exit rarely, so the drift stays small.
 
-use crossbeam_utils::CachePadded;
 use mimalloc::MiMalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::thread::LocalKey;
 
-const STRIPES: usize = 64;
 const FLUSH: isize = 32 * 1024;
 
 thread_local! {
     // Const-initialised with no destructor: this runs inside the allocator, so it must not allocate.
-    static STRIPE_IDX: Cell<usize> = const { Cell::new(usize::MAX) };
+    static PENDING: Cell<isize> = const { Cell::new(0) };
 }
 
-static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
-
-fn stripe_index() -> usize {
-    // `try_with` fails while the thread's TLS is torn down; any fixed stripe is correct then.
-    STRIPE_IDX
-        .try_with(|c| {
-            let mut i = c.get();
-            if i == usize::MAX {
-                i = NEXT_STRIPE.fetch_add(1, Relaxed) % STRIPES;
-                c.set(i);
-            }
-            i
-        })
-        .unwrap_or(0)
-}
-
-/// A signed byte counter whose updates rarely touch shared memory.
-pub struct Stripes {
+/// A signed byte counter. Each thread holds less than `FLUSH` bytes of it back.
+pub struct Counter {
     global: AtomicIsize,
-    stripes: [CachePadded<AtomicIsize>; STRIPES],
 }
 
-impl Stripes {
-    pub const fn new() -> Stripes {
-        Stripes {
+impl Counter {
+    pub const fn new() -> Counter {
+        Counter {
             global: AtomicIsize::new(0),
-            stripes: [const { CachePadded::new(AtomicIsize::new(0)) }; STRIPES],
         }
     }
 
-    pub fn add(&self, delta: isize) {
-        let stripe = &self.stripes[stripe_index()];
-        let d = stripe.fetch_add(delta, Relaxed) + delta;
-        if d.abs() >= FLUSH {
-            // Threads sharing a stripe may both reach here; swap hands each byte to exactly one of them.
-            self.global.fetch_add(stripe.swap(0, Relaxed), Relaxed);
+    pub fn add(&self, pending: &'static LocalKey<Cell<isize>>, delta: isize) {
+        let local = pending.try_with(|p| {
+            let d = p.get() + delta;
+            if d.abs() >= FLUSH {
+                self.global.fetch_add(d, Relaxed);
+                p.set(0);
+            } else {
+                p.set(d);
+            }
+        });
+        if local.is_err() {
+            self.global.fetch_add(delta, Relaxed);
         }
     }
 
-    /// The global counter only. It lags the truth by less than `STRIPES * FLUSH` bytes.
+    /// The global counter only. It lags the truth by less than `FLUSH` bytes per thread.
     pub fn total(&self) -> isize {
         self.global.load(Relaxed)
     }
-
-    pub fn exact(&self) -> isize {
-        self.stripes
-            .iter()
-            .fold(self.total(), |acc, s| acc + s.load(Relaxed))
-    }
 }
 
-impl Default for Stripes {
+impl Default for Counter {
     fn default() -> Self {
         Self::new()
     }
 }
 
-static LIVE: Stripes = Stripes::new();
+static LIVE: Counter = Counter::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// mimalloc wrapped to count the requested size of every live block.
@@ -89,7 +75,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc(layout) };
         if !p.is_null() {
-            LIVE.add(layout.size() as isize);
+            LIVE.add(&PENDING, layout.size() as isize);
         }
         p
     }
@@ -97,13 +83,13 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc_zeroed(layout) };
         if !p.is_null() {
-            LIVE.add(layout.size() as isize);
+            LIVE.add(&PENDING, layout.size() as isize);
         }
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.add(-(layout.size() as isize));
+        LIVE.add(&PENDING, -(layout.size() as isize));
         unsafe { MiMalloc.dealloc(ptr, layout) }
     }
 
@@ -111,7 +97,7 @@ unsafe impl GlobalAlloc for Counting {
         // On failure the old block stays live, so the counter must only change on success.
         let p = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            LIVE.add(new_size as isize - layout.size() as isize);
+            LIVE.add(&PENDING, new_size as isize - layout.size() as isize);
         }
         p
     }
@@ -154,34 +140,61 @@ pub fn committed_bytes() -> u64 {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static PENDING: Cell<isize> = const { Cell::new(0) };
+    }
+
     #[test]
-    fn totals_match_after_many_threads() {
-        let s = std::sync::Arc::new(Stripes::new());
-        let hs: Vec<_> = (0..8)
+    fn many_threads_converge_within_one_flush_each() {
+        let c = std::sync::Arc::new(Counter::new());
+        let threads = 8;
+        let hs: Vec<_> = (0..threads)
             .map(|_| {
-                let s = s.clone();
+                let c = c.clone();
                 std::thread::spawn(move || {
                     for _ in 0..1000 {
-                        s.add(1024)
+                        c.add(&PENDING, 1024)
                     }
                     for _ in 0..500 {
-                        s.add(-1024)
+                        c.add(&PENDING, -1024)
                     }
                 })
             })
             .collect();
         hs.into_iter().for_each(|h| h.join().unwrap());
-        assert_eq!(s.exact(), 8 * 500 * 1024);
-        assert!((s.total() - s.exact()).unsigned_abs() <= STRIPES * FLUSH as usize);
+        let exact = threads * 500 * 1024;
+        assert!((c.total() - exact).unsigned_abs() <= threads as usize * FLUSH as usize);
+        assert!(c.total() > 0);
     }
 
     #[test]
-    fn exiting_threads_do_not_drift() {
-        let s = std::sync::Arc::new(Stripes::new());
-        for _ in 0..200 {
-            let s = s.clone();
-            std::thread::spawn(move || s.add(1000)).join().unwrap();
+    fn an_exiting_thread_loses_less_than_one_flush() {
+        let c = std::sync::Arc::new(Counter::new());
+        let threads = 200;
+        for _ in 0..threads {
+            let c = c.clone();
+            std::thread::spawn(move || c.add(&PENDING, FLUSH - 1))
+                .join()
+                .unwrap();
         }
-        assert_eq!(s.exact(), 200_000);
+        assert_eq!(c.total(), 0);
+        for _ in 0..threads {
+            let c = c.clone();
+            std::thread::spawn(move || (0..100).for_each(|_| c.add(&PENDING, 1000)))
+                .join()
+                .unwrap();
+        }
+        let exact = threads * 100 * 1000;
+        assert!(c.total() <= exact);
+        assert!(exact - c.total() < threads * FLUSH);
+    }
+
+    #[test]
+    fn a_full_flush_reaches_the_global_at_once() {
+        let c = Counter::new();
+        c.add(&PENDING, FLUSH);
+        assert_eq!(c.total(), FLUSH);
+        c.add(&PENDING, -FLUSH);
+        assert_eq!(c.total(), 0);
     }
 }

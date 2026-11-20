@@ -964,7 +964,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
- "crossbeam-utils",
  "ctutils",
  "data-encoding",
  "discus",
