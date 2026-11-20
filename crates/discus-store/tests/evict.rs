@@ -102,5 +102,7 @@ fn charges_do_not_count_with_a_memory_source() {
     s.set_memory_source(Box::new(|| 1_000));
     s.charge(50_000);
     assert_eq!(s.used_memory(), 1_000);
-    assert!(s.estimate() >= 50_000);
+    assert_eq!(s.estimate(), 50_000);
+    s.release(50_000);
+    assert_eq!(s.estimate(), 0);
 }

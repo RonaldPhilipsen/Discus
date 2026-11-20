@@ -24,6 +24,9 @@ impl Store {
     /// least-recently-used entries, then the pressure hook (the oldest hints), then the oldest
     /// tombstones, which marks their shards `needs_refill`.
     ///
+    /// `Full` comes only after everything that can be freed is gone: no evictable entry, no
+    /// pressure to give, no tombstone left.
+    ///
     /// A request larger than `max_memory` is refused up front, so one huge value cannot flush
     /// the whole store. Callers must not hold a store lock while they call this.
     pub fn reserve(&self, bytes: u64) -> Admit {
@@ -31,11 +34,17 @@ impl Store {
         if bytes > max {
             return Admit::TooLarge;
         }
-        while self.used_memory() + bytes > max {
+        loop {
+            // One read per step: with a memory source, another thread's free can lower the
+            // value between two reads.
+            let over = (self.used_memory() + bytes).saturating_sub(max);
+            if over == 0 {
+                break;
+            }
             if self.evict_one() {
                 continue;
             }
-            let want = self.used_memory() + bytes - max;
+            let want = over;
             if self.pressure.get().is_some_and(|free| free(want) > 0) {
                 continue;
             }
