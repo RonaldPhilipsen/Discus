@@ -4,9 +4,10 @@ use tokio_util::sync::CancellationToken;
 // Every request allocates for parsing, frames, and replies. The system allocator took 10% to 16%
 // of the CPU under load with glibc, and the release image links musl, whose allocator is slower.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: discus::alloc::Counting = discus::alloc::Counting;
 
 fn main() -> std::io::Result<()> {
+    discus::alloc::install();
     let config = match Config::load_from(std::env::args_os()) {
         Ok(config) => config,
         Err(e) => {
