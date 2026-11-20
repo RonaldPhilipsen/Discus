@@ -79,14 +79,17 @@ impl Default for Stripes {
 static LIVE: Stripes = Stripes::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// mimalloc wrapped to count the usable size of every live block.
+/// mimalloc wrapped to count the requested size of every live block.
+///
+/// The requested size skips a `mi_usable_size` lookup on every call and misses only mimalloc's
+/// size-class rounding.
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc(layout) };
         if !p.is_null() {
-            LIVE.add(unsafe { MiMalloc.usable_size(p) } as isize);
+            LIVE.add(layout.size() as isize);
         }
         p
     }
@@ -94,23 +97,21 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { MiMalloc.alloc_zeroed(layout) };
         if !p.is_null() {
-            LIVE.add(unsafe { MiMalloc.usable_size(p) } as isize);
+            LIVE.add(layout.size() as isize);
         }
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // The size must be read before the block is freed.
-        LIVE.add(-(unsafe { MiMalloc.usable_size(ptr) } as isize));
+        LIVE.add(-(layout.size() as isize));
         unsafe { MiMalloc.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // On failure the old block stays live, so the counter must only change on success.
-        let old = unsafe { MiMalloc.usable_size(ptr) } as isize;
         let p = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            LIVE.add(unsafe { MiMalloc.usable_size(p) } as isize - old);
+            LIVE.add(new_size as isize - layout.size() as isize);
         }
         p
     }
