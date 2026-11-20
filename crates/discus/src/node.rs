@@ -246,6 +246,9 @@ impl Node {
             },
             wall,
         );
+        if crate::alloc::installed() {
+            store.set_memory_source(Box::new(crate::alloc::live_bytes));
+        }
         let id = config.node_id.unwrap_or_else(NodeId::random);
         let cluster_id = config.cluster_id.unwrap_or_else(ClusterId::mint);
         // A static node takes its client address only from the flag, because its peers list the

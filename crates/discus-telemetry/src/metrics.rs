@@ -41,6 +41,8 @@ pub struct StoreStats {
     pub misses: u64,
     pub evictions: u64,
     pub used_memory: u64,
+    pub dataset_memory: u64,
+    pub committed_memory: u64,
     pub max_memory: u64,
     pub keys: u64,
 }
@@ -243,9 +245,21 @@ impl Metrics {
         };
         store_gauge(
             "discus.memory.used",
-            "Estimated bytes used by the store",
+            "Live heap bytes of the process. Without the counting allocator, the store estimate.",
             "By",
             |s| s.used_memory,
+        );
+        store_gauge(
+            "discus.memory.dataset",
+            "Estimated bytes of the stored entries, tombstones and hints",
+            "By",
+            |s| s.dataset_memory,
+        );
+        store_gauge(
+            "discus.memory.committed",
+            "Bytes that the allocator holds from the operating system",
+            "By",
+            |s| s.committed_memory,
         );
         store_gauge(
             "discus.memory.limit",

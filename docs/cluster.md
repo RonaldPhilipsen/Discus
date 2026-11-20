@@ -1162,13 +1162,20 @@ measures the time since it last heard from the winning members:
 
 ## Memory
 
-`--max-memory` is one budget for entries, tombstones, hints, write sets, and counter state. At the
-limit, the node evicts in this order:
+`--max-memory` is one budget for entries, tombstones, hints, write sets, and counter state. The
+budget applies to the live heap of the process, which is the number of bytes that the program has
+allocated and not yet freed. `INFO` shows it as `used_memory`. The field `used_memory_dataset`
+is the estimate for the stored data alone. The field `allocator_committed` is the memory that
+the allocator holds from the operating system. At the limit, the node evicts in this order:
 
 1. Normal entries, by sampled LRU.
 2. The oldest hints.
 3. The oldest tombstones. The node marks their part of the store for a refill, and a rejoin
    clears that part.
+
+A node evicts only keys that it is primary for. An eviction reaches the replicas as a delete.
+Replicas store copies over the budget, as Valkey does with `replica-ignore-maxmemory yes`. A
+write that cannot fit after eviction gets `-OOM command not allowed when used memory > 'maxmemory'.`
 
 Tombstones also have their own share, `--tombstone-reserve-percent` (default 5). Past it, the oldest
 tombstones go first. Write sets are never evicted for memory. Each key that enters a write set must

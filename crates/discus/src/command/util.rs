@@ -78,11 +78,19 @@ pub fn check_mset(node: &Node, cmd: &[Bytes]) -> Result<(), CommandError> {
 
 /// Make room for a write of about `bytes`. A value larger than the whole budget is refused.
 pub fn admit(node: &Node, bytes: usize) -> Result<(), CommandError> {
-    match node
-        .store
-        .reserve(bytes as u64 + discus_store::entry::ENTRY_OVERHEAD)
-    {
-        discus_store::Admit::Ok | discus_store::Admit::Full => Ok(()),
+    admit_result(
+        node.store
+            .reserve(bytes as u64 + discus_store::entry::ENTRY_OVERHEAD),
+    )
+}
+
+/// The reply for an `Admit`: `Full` is the Valkey `-OOM` for a write that eviction cannot fit.
+pub fn admit_result(a: discus_store::Admit) -> Result<(), CommandError> {
+    match a {
+        discus_store::Admit::Ok => Ok(()),
+        discus_store::Admit::Full => Err(CommandError::Custom(
+            "OOM command not allowed when used memory > 'maxmemory'.".into(),
+        )),
         discus_store::Admit::TooLarge => Err(CommandError::Custom(
             "OOM value larger than maxmemory".into(),
         )),
@@ -94,6 +102,23 @@ pub use discus_store::glob_match;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_is_the_valkey_oom_error() {
+        assert_eq!(
+            admit_result(discus_store::Admit::Full),
+            Err(CommandError::Custom(
+                "OOM command not allowed when used memory > 'maxmemory'.".into()
+            ))
+        );
+        assert_eq!(
+            admit_result(discus_store::Admit::TooLarge),
+            Err(CommandError::Custom(
+                "OOM value larger than maxmemory".into()
+            ))
+        );
+        assert_eq!(admit_result(discus_store::Admit::Ok), Ok(()));
+    }
 
     /// The integers that `string2ll` of redis-server 8.10.2 accepts: `SET k 007` then `INCR k`
     /// is an error there.
