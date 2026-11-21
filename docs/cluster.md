@@ -1178,6 +1178,10 @@ owns. An eviction reaches the replicas as a delete.
 Replicas store copies over the budget, as Valkey does with `replica-ignore-maxmemory yes`. A
 write that cannot fit after eviction gets `-OOM command not allowed when used memory > 'maxmemory'.`
 
+The node turns off transparent huge pages for its own process at startup, as Valkey does by
+default. With huge pages, the allocator cannot give freed memory back in small parts. Under write
+churn, the resident memory then grows to about 1.6 times the live heap.
+
 Tombstones also have their own share, `--tombstone-reserve-percent` (default 5). Past it, the oldest
 tombstones go first. Write sets are never evicted for memory. Each key that enters a write set must
 fit its bounds.

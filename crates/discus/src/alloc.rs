@@ -111,9 +111,20 @@ const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 /// It also makes mimalloc return freed pages to the system at once. The default delay of one
 /// second lets resident memory run far past the live heap under a write burst, and the cgroup
 /// limit sees resident memory.
+///
+/// It also turns off transparent huge pages for the process, as Valkey does by default. mimalloc
+/// asks for huge pages on its arenas, and a purge of 64 KiB inside a 2 MiB huge page frees
+/// nothing. Under SET churn that held 1.5 to 1.65 times the live heap resident, and 1.15 times
+/// without huge pages.
 pub fn install() {
     // SAFETY: mi_option_set only stores the value. mimalloc reads it on each purge.
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
+    // SAFETY: PR_SET_THP_DISABLE takes no pointers. It also overrides MADV_HUGEPAGE, so it holds
+    // for the arenas mimalloc mapped before main. A failure only leaves huge pages on.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
     INSTALLED.store(true, Relaxed);
 }
 
