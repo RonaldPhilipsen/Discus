@@ -39,8 +39,8 @@ impl Store {
     /// least-recently-used entries, then the pressure hook (the oldest hints), then the oldest
     /// tombstones, which marks their shards `needs_refill`.
     ///
-    /// `Full` comes only after everything that can be freed is gone: no evictable entry, no
-    /// pressure to give, no tombstone left.
+    /// `Full` comes only after everything that can be freed is gone: a scan found no evictable
+    /// entry, and no pressure or tombstone is left to give.
     ///
     /// A request larger than `max_memory` is refused up front, so one huge value cannot flush
     /// the whole store. Callers must not hold a store lock while they call this.
@@ -49,6 +49,10 @@ impl Store {
         if bytes > max {
             return Admit::TooLarge;
         }
+        // A node over the budget with only replica keys has nothing to evict. Freeing hints or
+        // tombstones makes no key evictable, so one scan that finds nothing ends the scans for
+        // this call. Without this, each freed tombstone costs one more scan of every shard.
+        let mut evictable = true;
         loop {
             // One read per step: with a memory source, another thread's free can lower the
             // value between two reads.
@@ -56,9 +60,10 @@ impl Store {
             if over == 0 {
                 break;
             }
-            if self.evict_one() {
+            if evictable && self.evict_one() {
                 continue;
             }
+            evictable = false;
             let want = over;
             if self.pressure.get().is_some_and(|free| free(want) > 0) {
                 continue;

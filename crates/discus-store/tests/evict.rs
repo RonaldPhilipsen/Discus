@@ -241,3 +241,44 @@ fn the_evictor_gets_the_sampled_version() {
         assert_eq!(Some(*sampled), *stored);
     }
 }
+
+/// Refuses every key, as a node that holds only replica keys, and counts the keys it was asked
+/// about.
+struct Never(Arc<std::sync::atomic::AtomicUsize>);
+
+impl discus_store::Evictor for Never {
+    fn may_evict(&self, _db: u32, _key: &[u8]) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
+    fn evict(&self, _db: u32, _key: &bytes::Bytes, _sampled: Version) -> bool {
+        false
+    }
+}
+
+#[test]
+fn reserve_scans_for_evictable_keys_once_when_none_is_left() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const KEYS: usize = 9;
+    const STEPS: usize = 50;
+    let s = sourced(20_000, 10_000);
+    for i in 0..KEYS {
+        s.write(0, format!("k{i}").as_bytes(), Version::zero(), |slot| {
+            slot.set(Some(entry(100)))
+        });
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    s.set_evictor(Box::new(Never(asked.clone())));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = steps.clone();
+    s.set_pressure(Box::new(move |_| {
+        u64::from(counted.fetch_add(1, Ordering::Relaxed) < STEPS)
+    }));
+    assert_eq!(s.reserve(100), Admit::Full);
+    assert_eq!(steps.load(Ordering::Relaxed), STEPS + 1);
+    // One scan reads each live entry at most once. A scan per pressure step would ask about
+    // every key again on each of the STEPS steps.
+    assert!(asked.load(Ordering::Relaxed) <= KEYS, "{asked:?}");
+    assert_eq!(s.len(), KEYS);
+}
