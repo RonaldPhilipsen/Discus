@@ -1060,6 +1060,127 @@ mod tests {
         }
     }
 
+    /// The bytes of every stored entry and tombstone, counted from the maps.
+    fn recount(s: &Store) -> u64 {
+        s.shards
+            .iter()
+            .map(|sh| {
+                let guard = sh.inner.read();
+                guard
+                    .dbs
+                    .iter()
+                    .flat_map(|(_, d)| d.map.iter())
+                    .map(|(k, e)| estimate_size(k, e))
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    /// Evicts every other key with a tombstone through the store, as a replicated primary does.
+    struct Tombstones(std::sync::Weak<Store>, std::sync::atomic::AtomicU64);
+
+    impl crate::Evictor for Tombstones {
+        fn may_evict(&self, _db: u32, key: &[u8]) -> bool {
+            key.last().is_some_and(|d| d % 2 == 0)
+        }
+
+        fn evict(&self, db: u32, key: &Bytes, sampled: Version) -> bool {
+            let Some(s) = self.0.upgrade() else {
+                return false;
+            };
+            let t = self.1.fetch_add(1, Ordering::Relaxed) + 1_000_000;
+            let stamp = Version::new(crate::NTP64(t), crate::NodeId::from_u128(9));
+            s.write(db, key, stamp, |slot| {
+                if slot.as_ref().is_some_and(|e| e.version == sampled) {
+                    slot.set(None);
+                    true
+                } else {
+                    false
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn the_dataset_bytes_match_the_stored_entries() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let s = Arc::new(Store::new(
+            StoreConfig {
+                shards: 4,
+                max_memory: 40_000,
+                tombstone_ttl_ms: 50,
+                tombstone_reserve: 4_000,
+            },
+            clock.clone(),
+        ));
+        s.set_evictor(Box::new(Tombstones(
+            Arc::downgrade(&s),
+            std::sync::atomic::AtomicU64::new(0),
+        )));
+        let origin = crate::NodeId::from_u128(1);
+        let mut t = 0u64;
+        let mut stamp = || {
+            t += 1;
+            Version::new(crate::NTP64(t), origin)
+        };
+        let mut rng = fastrand::Rng::with_seed(7);
+        for step in 0..20_000 {
+            let key = format!("k{}", rng.u8(..64));
+            let key = key.as_bytes();
+            let db = rng.u32(..2);
+            let size = rng.usize(..300);
+            let value = || Value::Str(vec![0u8; size].into());
+            match rng.u8(..12) {
+                0 | 1 => {
+                    let ttl = rng.u64(..100);
+                    let deadline = rng.bool().then(|| clock.now_ms() + ttl);
+                    let e = Entry::new(value(), deadline);
+                    s.write(db, key, stamp(), |slot| slot.set(Some(e)));
+                }
+                2 => {
+                    s.write(db, key, stamp(), |slot| slot.set(None));
+                }
+                3 => {
+                    s.write(db, key, Version::zero(), |slot| slot.set(None));
+                }
+                4 => {
+                    let mut e = Entry::new(value(), None);
+                    e.version = stamp();
+                    e.tombstone = rng.bool();
+                    if rng.u8(..4) == 0 {
+                        e.expires_at_ms = Some(clock.now_ms().saturating_sub(1));
+                    }
+                    s.apply(db, key, e);
+                }
+                5 => {
+                    s.remove(db, key);
+                }
+                6 => {
+                    s.remove_if(db, key, |e| e.tombstone);
+                }
+                7 => {
+                    s.reserve(rng.u64(..5_000));
+                }
+                8 => {
+                    s.sweep_expired(rng.usize(..8));
+                }
+                9 => clock.advance(rng.u64(..30)),
+                10 => {
+                    s.read(db, key, |_| ());
+                }
+                _ => match rng.u8(..20) {
+                    0 => s.clear_shard(rng.usize(..4)),
+                    1 => s.retain(|k| k.last().is_some_and(|d| d % 3 != 0)),
+                    2 => s.clear_db(db),
+                    _ => {
+                        s.drop_oldest_tombstone();
+                    }
+                },
+            }
+            assert_eq!(s.used_memory_dataset(), recount(&s), "step {step}");
+        }
+    }
+
     #[test]
     fn a_borrowed_db_key_finds_its_key_only() {
         let set: std::collections::HashSet<DbKey> = [DbKey::new(1, &b"k"[..])].into();
