@@ -10,11 +10,11 @@
 //! can run after other thread-locals are gone and can itself allocate. Tokio keeps its worker
 //! threads for the whole process, and blocking threads exit rarely, so the drift stays small.
 
-use mimalloc::MiMalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::thread::LocalKey;
+use tikv_jemallocator::Jemalloc;
 
 const FLUSH: isize = 32 * 1024;
 
@@ -65,15 +65,15 @@ impl Default for Counter {
 static LIVE: Counter = Counter::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// mimalloc wrapped to count the requested size of every live block.
+/// jemalloc wrapped to count the requested size of every live block.
 ///
-/// The requested size skips a `mi_usable_size` lookup on every call and misses only mimalloc's
-/// size-class rounding.
+/// The requested size skips a `malloc_usable_size` lookup on every call and misses only the
+/// size-class rounding of jemalloc.
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { MiMalloc.alloc(layout) };
+        let p = unsafe { Jemalloc.alloc(layout) };
         if !p.is_null() {
             LIVE.add(&PENDING, layout.size() as isize);
         }
@@ -81,7 +81,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { MiMalloc.alloc_zeroed(layout) };
+        let p = unsafe { Jemalloc.alloc_zeroed(layout) };
         if !p.is_null() {
             LIVE.add(&PENDING, layout.size() as isize);
         }
@@ -90,12 +90,12 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.add(&PENDING, -(layout.size() as isize));
-        unsafe { MiMalloc.dealloc(ptr, layout) }
+        unsafe { Jemalloc.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // On failure the old block stays live, so the counter must only change on success.
-        let p = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
+        let p = unsafe { Jemalloc.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             LIVE.add(&PENDING, new_size as isize - layout.size() as isize);
         }
@@ -103,24 +103,21 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-// libmimalloc-sys exports no constant for it. The index is the same in mimalloc v2 and v3.
-const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+/// The jemalloc options, read at its first allocation. As in Valkey, a background thread purges
+/// freed pages, so no allocation or free on a client thread pays for a purge. Under SET load,
+/// mimalloc with an immediate purge cost 27% more CPU per SET than jemalloc, and with its default
+/// purge delay 7% more, while it held 1.6 to 2.1 times the live heap resident against 1.4 to 1.5.
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &u8 = &b"background_thread:true\0"[0];
 
 /// Marks that `Counting` is the global allocator, so `live_bytes` can be trusted.
 ///
-/// It also makes mimalloc return freed pages to the system at once. The default delay of one
-/// second lets resident memory run far past the live heap under a write burst, and the cgroup
-/// limit sees resident memory.
-///
-/// It also turns off transparent huge pages for the process, as Valkey does by default. mimalloc
-/// asks for huge pages on its arenas, and a purge of 64 KiB inside a 2 MiB huge page frees
-/// nothing. Under SET churn that held 1.5 to 1.65 times the live heap resident, and 1.15 times
-/// without huge pages.
+/// It also turns off transparent huge pages for the process, as Valkey does by default. A purge
+/// of a few pages inside a 2 MiB huge page frees nothing, so under write churn the resident
+/// memory grew far past the live heap.
 pub fn install() {
-    // SAFETY: mi_option_set only stores the value. mimalloc reads it on each purge.
-    unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
-    // SAFETY: PR_SET_THP_DISABLE takes no pointers. It also overrides MADV_HUGEPAGE, so it holds
-    // for the arenas mimalloc mapped before main. A failure only leaves huge pages on.
+    // SAFETY: PR_SET_THP_DISABLE takes no pointers. A failure only leaves huge pages on.
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
@@ -136,24 +133,15 @@ pub fn live_bytes() -> u64 {
     LIVE.total().max(0) as u64
 }
 
-/// Bytes mimalloc holds committed from the OS, which is what the cgroup limit sees.
+/// Bytes of the pages that jemalloc holds resident, which is what the cgroup limit sees of the
+/// heap. 0 when jemalloc cannot report it.
 pub fn committed_bytes() -> u64 {
-    let mut commit = 0usize;
-    let mut unused = 0usize;
-    // SAFETY: every out pointer is valid for a write of one usize.
-    unsafe {
-        libmimalloc_sys::mi_process_info(
-            &mut unused,
-            &mut unused,
-            &mut unused,
-            &mut unused,
-            &mut unused,
-            &mut commit,
-            &mut unused,
-            &mut unused,
-        );
+    use tikv_jemalloc_ctl::{epoch, stats};
+    // The statistics are a snapshot that only a new epoch refreshes.
+    if epoch::advance().is_err() {
+        return 0;
     }
-    commit as u64
+    stats::resident::read().map_or(0, |b| b as u64)
 }
 
 #[cfg(test)]
