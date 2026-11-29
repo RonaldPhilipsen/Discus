@@ -579,6 +579,7 @@ restart.
 | `--handoff-rate-bytes` | 33554432 | Bytes per second that one handoff scan sends, at most. |
 | `--handoff-timeout-ms` | 300000 | Time after which a node gives up on an incoming handoff. |
 | `--tombstone-ttl-ms` | 3600000 | How long a delete marker lives. |
+| `--memory-limit-percent` | 85 | The share of the container memory limit that the node keeps its memory below. Above it, the node evicts even under `--max-memory`. |
 | `--tombstone-reserve-percent` | 5 | The share of `--max-memory` for tombstones. |
 | `--write-set-keys` | 4096 | Keys in the write set of one connection, at most. The `WAIT` record has the same cap. |
 | `--write-set-bytes` | 1048576 | Bytes in the write set of one connection, at most. The `WAIT` record has the same cap. |
@@ -1181,6 +1182,18 @@ write that cannot fit after eviction gets `-OOM command not allowed when used me
 The node turns off transparent huge pages for its own process at startup, as Valkey does by
 default. With huge pages, the allocator cannot give freed memory back in small parts. Under write
 churn, the resident memory then grows to about 1.6 times the live heap.
+
+The kernel does not kill the process on the live heap. It kills on the memory that the cgroup
+charges: the resident pages and the kernel memory, such as socket buffers. Under write churn, the
+resident memory is 1.4 to 1.6 times the live heap, because the allocator cannot give back pages
+that hold a few live blocks. So the node reads the charge of its cgroup every 100 ms. If the
+charge is above `--memory-limit-percent` (default 85) of the container memory limit, the node
+lowers its budget by the difference and evicts down to it. The lowered budget never goes below
+half of `--max-memory`. Without a container memory limit, only `--max-memory` applies.
+
+Each key costs its hash table slot, 129 bytes, on top of its key and value. A tombstone costs the
+same slot, and the tombstone share counts it. A hash table does not shrink when keys go. The TTL
+sweep shrinks a table when fewer than 1 in 8 of its slots hold a key, as Valkey does.
 
 Tombstones also have their own share, `--tombstone-reserve-percent` (default 5). Past it, the oldest
 tombstones go first. Write sets are never evicted for memory. Each key that enters a write set must
