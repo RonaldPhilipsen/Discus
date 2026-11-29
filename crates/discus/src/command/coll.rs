@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
-use discus_store::entry::ENTRY_OVERHEAD;
+use discus_store::entry::MEMBER_OVERHEAD;
 use discus_store::{Entry, Value as Stored, ZSet};
 
 use super::error::CommandError;
@@ -36,7 +36,7 @@ macro_rules! collection {
                 }
             }
             fn into_stored(self) -> Stored {
-                Stored::$variant(self)
+                Stored::$variant(Box::new(self))
             }
             fn count(&self) -> usize {
                 self.len()
@@ -73,7 +73,7 @@ impl Collection for VecDeque<Bytes> {
         }
     }
     fn into_stored(self) -> Stored {
-        Stored::List(self)
+        Stored::List(Box::new(self))
     }
     fn count(&self) -> usize {
         self.len()
@@ -107,7 +107,7 @@ pub fn mutate<'a, C: Collection, R>(
     let adds: Vec<&Bytes> = adds.into_iter().collect();
     admit(
         node,
-        key.len() + grow_bytes + adds.len() * ENTRY_OVERHEAD as usize,
+        key.len() + grow_bytes + adds.len() * MEMBER_OVERHEAD as usize,
     )?;
     let stamp = node.stamp()?;
     node.write(db, key, stamp, |slot| {

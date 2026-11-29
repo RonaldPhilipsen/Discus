@@ -48,10 +48,22 @@ fn batch() -> Batch {
             DbKey::new(0, "s"),
             entry(Value::Str("val".into()), v(1), Some(1234)),
         ),
-        (DbKey::new(0, "h"), entry(Value::Hash(hash), v(2), None)),
-        (DbKey::new(0, "set"), entry(Value::Set(set), v(3), None)),
-        (DbKey::new(0, "z"), entry(Value::ZSet(zset), v(4), None)),
-        (DbKey::new(0, "l"), entry(Value::List(list), v(6), None)),
+        (
+            DbKey::new(0, "h"),
+            entry(Value::Hash(Box::new(hash)), v(2), None),
+        ),
+        (
+            DbKey::new(0, "set"),
+            entry(Value::Set(Box::new(set)), v(3), None),
+        ),
+        (
+            DbKey::new(0, "z"),
+            entry(Value::ZSet(Box::new(zset)), v(4), None),
+        ),
+        (
+            DbKey::new(0, "l"),
+            entry(Value::List(Box::new(list)), v(6), None),
+        ),
         (DbKey::new(0, "t"), tomb),
     ];
     b.offers = vec![(DbKey::new(0, "o"), v(7))];

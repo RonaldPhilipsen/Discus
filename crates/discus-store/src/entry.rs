@@ -4,8 +4,12 @@ use discus_placement::Version;
 
 use crate::Value;
 
-/// Fixed bookkeeping cost that the memory estimate adds per entry and per collection member.
-pub const ENTRY_OVERHEAD: u64 = 64;
+/// Fixed cost that the memory estimate adds per key: its hash table slot and control byte. A
+/// tombstone costs the same slot, and the tombstone reserve is measured with this estimate.
+pub const ENTRY_OVERHEAD: u64 = std::mem::size_of::<(bytes::Bytes, Entry)>() as u64 + 1;
+
+/// Fixed cost that the memory estimate adds per collection member.
+pub const MEMBER_OVERHEAD: u64 = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -44,11 +48,11 @@ pub fn estimate_size(key: &[u8], entry: &Entry) -> u64 {
         crate::Value::Str(b) => b.len() as u64,
         crate::Value::Hash(h) => h
             .iter()
-            .map(|(k, v)| (k.len() + v.len()) as u64 + ENTRY_OVERHEAD)
+            .map(|(k, v)| (k.len() + v.len()) as u64 + MEMBER_OVERHEAD)
             .sum(),
         crate::Value::ZSet(z) => z.byte_size(),
-        crate::Value::Set(s) => s.iter().map(|m| m.len() as u64 + ENTRY_OVERHEAD).sum(),
-        crate::Value::List(l) => l.iter().map(|m| m.len() as u64 + ENTRY_OVERHEAD).sum(),
+        crate::Value::Set(s) => s.iter().map(|m| m.len() as u64 + MEMBER_OVERHEAD).sum(),
+        crate::Value::List(l) => l.iter().map(|m| m.len() as u64 + MEMBER_OVERHEAD).sum(),
     };
     key.len() as u64 + payload + ENTRY_OVERHEAD
 }

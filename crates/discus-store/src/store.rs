@@ -307,11 +307,18 @@ impl Slot {
 /// Frees memory held outside the store (hints) when the store runs out of normal entries.
 pub type Pressure = Box<dyn Fn(u64) -> u64 + Send + Sync>;
 
+/// Reports the process's live heap bytes. With one set, it replaces the per-entry estimate as
+/// the memory the budget is compared with.
+pub type MemorySource = Box<dyn Fn() -> u64 + Send + Sync>;
+
 pub struct Store {
     pub(crate) shards: Vec<Shard>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) config: StoreConfig,
+    /// Bytes of entries and tombstones, from `adjust_used` alone.
     used: AtomicU64,
+    /// Bytes charged with `charge`: memory held outside the store.
+    outside: AtomicU64,
     /// Live entries, including expired ones that nobody reaped yet. Tombstones are apart.
     len: AtomicUsize,
     tomb_count: AtomicUsize,
@@ -319,6 +326,11 @@ pub struct Store {
     pub(crate) evict_shard: AtomicUsize,
     pub(crate) evicted: AtomicU64,
     pub(crate) pressure: OnceLock<Pressure>,
+    pub(crate) evictor: OnceLock<Box<dyn crate::evict::Evictor>>,
+    memory_source: OnceLock<MemorySource>,
+    /// A budget below `max_memory` that the owner sets, such as from the container memory
+    /// charge. `u64::MAX` when unset.
+    budget_cap: AtomicU64,
 }
 
 impl Store {
@@ -337,13 +349,21 @@ impl Store {
             clock,
             config,
             used: AtomicU64::new(0),
+            outside: AtomicU64::new(0),
             len: AtomicUsize::new(0),
             tomb_count: AtomicUsize::new(0),
             tomb_bytes: AtomicU64::new(0),
             evict_shard: AtomicUsize::new(0),
             evicted: AtomicU64::new(0),
             pressure: OnceLock::new(),
+            evictor: OnceLock::new(),
+            memory_source: OnceLock::new(),
+            budget_cap: AtomicU64::new(u64::MAX),
         }
+    }
+
+    pub fn config(&self) -> &StoreConfig {
+        &self.config
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -553,7 +573,9 @@ impl Store {
     /// tombstone or not. The entry keeps its own version and deadline. An entry that is already
     /// expired is not stored. If it is newer than a local entry, a tombstone with its version
     /// replaces that entry: a write with a deadline in the past is a delete, and the older value
-    /// must not stay. Returns true when the entry or the tombstone was stored.
+    /// must not stay. The memory budget does not gate it: a replica copy follows its primary, as
+    /// Valkey's `replica-ignore-maxmemory yes`. Returns true when the entry or the tombstone was
+    /// stored.
     pub fn apply(&self, db: u32, key: &[u8], mut entry: Entry) -> bool {
         let now = self.clock.now_ms();
         if entry.is_expired(now) {
@@ -563,52 +585,29 @@ impl Store {
         let tomb = entry.tombstone;
         let size = estimate_size(key, &entry);
         let shard = &self.shards[self.shard_index(key)];
-        // One lookup under the lock serves the common case: a newer live entry that fits the
-        // budget replaces the live entry in place. Only a stored entry that needs room drops the
-        // lock, because `reserve` can evict from any shard.
-        {
-            let mut guard = shard.inner.write();
-            let mut old = 0;
-            if let Some(d) = guard.get_mut(db) {
-                if let Some(cur) = d.map.get_mut(key) {
-                    // An expired entry still refuses an older version, or a late copy would
-                    // bring back a value that a newer write replaced before it expired.
-                    if cur.version >= entry.version {
-                        return false;
-                    }
-                    old = estimate_size(key, cur);
-                    let fits =
-                        self.used_memory() + size.saturating_sub(old) <= self.config.max_memory;
-                    if !tomb && !cur.tombstone && fits {
-                        self.adjust_used(old, size);
-                        d.deadlines.remove(cur.expires_at_ms);
-                        d.deadlines.add(entry.expires_at_ms);
-                        *cur = entry;
-                        return true;
-                    }
-                }
-            }
-            if tomb || self.used_memory() + size.saturating_sub(old) <= self.config.max_memory {
-                self.replace(&mut guard, db, key, entry);
-                drop(guard);
-                if tomb {
-                    self.enforce_reserve();
-                }
-                return true;
-            }
-        }
-        if self.reserve(size) != crate::Admit::Ok {
-            return false;
-        }
         let mut guard = shard.inner.write();
-        if guard
-            .get(db)
-            .and_then(|d| d.map.get(key))
-            .is_some_and(|cur| cur.version >= entry.version)
-        {
-            return false;
+        if let Some(d) = guard.get_mut(db) {
+            if let Some(cur) = d.map.get_mut(key) {
+                // An expired entry still refuses an older version, or a late copy would
+                // bring back a value that a newer write replaced before it expired.
+                if cur.version >= entry.version {
+                    return false;
+                }
+                if !tomb && !cur.tombstone {
+                    let old = estimate_size(key, cur);
+                    self.adjust_used(old, size);
+                    d.deadlines.remove(cur.expires_at_ms);
+                    d.deadlines.add(entry.expires_at_ms);
+                    *cur = entry;
+                    return true;
+                }
+            }
         }
         self.replace(&mut guard, db, key, entry);
+        drop(guard);
+        if tomb {
+            self.enforce_reserve();
+        }
         true
     }
 
@@ -881,19 +880,63 @@ impl Store {
             .sum()
     }
 
-    /// Bytes of entries, tombstones, and everything charged with [`Store::charge`].
+    /// The budget that [`Store::reserve`] makes room under: `max_memory`, or the cap from
+    /// [`Store::set_budget_cap`] when that is lower.
+    pub fn budget(&self) -> u64 {
+        self.config
+            .max_memory
+            .min(self.budget_cap.load(Ordering::Relaxed))
+    }
+
+    /// Lower the budget below `max_memory` until the next call. A cap above `max_memory` has no
+    /// effect.
+    pub fn set_budget_cap(&self, cap: u64) {
+        self.budget_cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// The memory the budget is compared with: the memory source when one is set, else
+    /// [`Store::estimate`].
     pub fn used_memory(&self) -> u64 {
+        match self.memory_source.get() {
+            Some(source) => source(),
+            None => self.estimate(),
+        }
+    }
+
+    /// Bytes of the hash table slots of every shard, empty slots included.
+    pub fn table_bytes(&self) -> u64 {
+        let slot = std::mem::size_of::<(Bytes, Entry)>() + 1;
+        self.shards
+            .iter()
+            .map(|s| (s.inner.read().num_buckets() * slot) as u64)
+            .sum()
+    }
+
+    /// Bytes of entries and tombstones alone.
+    pub fn used_memory_dataset(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// The dataset plus everything charged with [`Store::charge`].
+    pub fn estimate(&self) -> u64 {
+        self.used_memory_dataset() + self.outside.load(Ordering::Relaxed)
+    }
+
     /// Count memory held outside the store, such as hints and write sets, in the one budget
-    /// (spec section 11). The next [`Store::reserve`] makes room for it.
+    /// (spec section 11). The next [`Store::reserve`] makes room for it. With a memory source
+    /// the allocator already sees that memory, so the charge only shows in [`Store::estimate`].
     pub fn charge(&self, bytes: u64) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
+        self.outside.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn release(&self, bytes: u64) {
-        self.adjust_used(bytes, 0);
+        sub_saturating(&self.outside, bytes);
+    }
+
+    /// Set the source of the memory the budget is compared with. Only the first call has an
+    /// effect.
+    pub fn set_memory_source(&self, f: MemorySource) {
+        let _ = self.memory_source.set(f);
     }
 
     /// Set the hook that frees outside memory under pressure. It gets the bytes wanted and
@@ -985,17 +1028,20 @@ impl Store {
         if after >= before {
             self.used.fetch_add(after - before, Ordering::Relaxed);
         } else {
-            let less = before - after;
-            let mut cur = self.used.load(Ordering::Relaxed);
-            while let Err(seen) = self.used.compare_exchange_weak(
-                cur,
-                cur.saturating_sub(less),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                cur = seen;
-            }
+            sub_saturating(&self.used, before - after);
         }
+    }
+}
+
+fn sub_saturating(counter: &AtomicU64, less: u64) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(seen) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(less),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = seen;
     }
 }
 
@@ -1038,6 +1084,127 @@ mod tests {
         assert_eq!(s.random_key(7), None);
         for shard in &s.shards {
             assert!(shard.inner.read().dbs.is_empty());
+        }
+    }
+
+    /// The bytes of every stored entry and tombstone, counted from the maps.
+    fn recount(s: &Store) -> u64 {
+        s.shards
+            .iter()
+            .map(|sh| {
+                let guard = sh.inner.read();
+                guard
+                    .dbs
+                    .iter()
+                    .flat_map(|(_, d)| d.map.iter())
+                    .map(|(k, e)| estimate_size(k, e))
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    /// Evicts every other key with a tombstone through the store, as a replicated primary does.
+    struct Tombstones(std::sync::Weak<Store>, std::sync::atomic::AtomicU64);
+
+    impl crate::Evictor for Tombstones {
+        fn may_evict(&self, _db: u32, key: &[u8]) -> bool {
+            key.last().is_some_and(|d| d % 2 == 0)
+        }
+
+        fn evict(&self, db: u32, key: &Bytes, sampled: Version) -> bool {
+            let Some(s) = self.0.upgrade() else {
+                return false;
+            };
+            let t = self.1.fetch_add(1, Ordering::Relaxed) + 1_000_000;
+            let stamp = Version::new(crate::NTP64(t), crate::NodeId::from_u128(9));
+            s.write(db, key, stamp, |slot| {
+                if slot.as_ref().is_some_and(|e| e.version == sampled) {
+                    slot.set(None);
+                    true
+                } else {
+                    false
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn the_dataset_bytes_match_the_stored_entries() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let s = Arc::new(Store::new(
+            StoreConfig {
+                shards: 4,
+                max_memory: 40_000,
+                tombstone_ttl_ms: 50,
+                tombstone_reserve: 4_000,
+            },
+            clock.clone(),
+        ));
+        s.set_evictor(Box::new(Tombstones(
+            Arc::downgrade(&s),
+            std::sync::atomic::AtomicU64::new(0),
+        )));
+        let origin = crate::NodeId::from_u128(1);
+        let mut t = 0u64;
+        let mut stamp = || {
+            t += 1;
+            Version::new(crate::NTP64(t), origin)
+        };
+        let mut rng = fastrand::Rng::with_seed(7);
+        for step in 0..20_000 {
+            let key = format!("k{}", rng.u8(..64));
+            let key = key.as_bytes();
+            let db = rng.u32(..2);
+            let size = rng.usize(..300);
+            let value = || Value::Str(vec![0u8; size].into());
+            match rng.u8(..12) {
+                0 | 1 => {
+                    let ttl = rng.u64(..100);
+                    let deadline = rng.bool().then(|| clock.now_ms() + ttl);
+                    let e = Entry::new(value(), deadline);
+                    s.write(db, key, stamp(), |slot| slot.set(Some(e)));
+                }
+                2 => {
+                    s.write(db, key, stamp(), |slot| slot.set(None));
+                }
+                3 => {
+                    s.write(db, key, Version::zero(), |slot| slot.set(None));
+                }
+                4 => {
+                    let mut e = Entry::new(value(), None);
+                    e.version = stamp();
+                    e.tombstone = rng.bool();
+                    if rng.u8(..4) == 0 {
+                        e.expires_at_ms = Some(clock.now_ms().saturating_sub(1));
+                    }
+                    s.apply(db, key, e);
+                }
+                5 => {
+                    s.remove(db, key);
+                }
+                6 => {
+                    s.remove_if(db, key, |e| e.tombstone);
+                }
+                7 => {
+                    s.reserve(rng.u64(..5_000));
+                }
+                8 => {
+                    s.sweep_expired(rng.usize(..8));
+                }
+                9 => clock.advance(rng.u64(..30)),
+                10 => {
+                    s.read(db, key, |_| ());
+                }
+                _ => match rng.u8(..20) {
+                    0 => s.clear_shard(rng.usize(..4)),
+                    1 => s.retain(|k| k.last().is_some_and(|d| d % 3 != 0)),
+                    2 => s.clear_db(db),
+                    _ => {
+                        s.drop_oldest_tombstone();
+                    }
+                },
+            }
+            assert_eq!(s.used_memory_dataset(), recount(&s), "step {step}");
         }
     }
 

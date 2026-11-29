@@ -17,12 +17,12 @@ pub mod zset;
 pub use discus_placement::clock::{self, Clock, SystemClock};
 pub use discus_placement::{NodeId, Version, NTP64};
 pub use entry::{estimate_size, Entry};
-pub use evict::Admit;
+pub use evict::{Admit, Evictor};
 pub use glob::glob_match;
 pub use rank::rank_range;
 pub use store::{
-    refill_bucket, AsDbKey, DbKey, EntryCursor, Keyspace, Pressure, Slot, Store, StoreConfig,
-    DEFAULT_TOMBSTONE_TTL_MS, HASH_SEED,
+    refill_bucket, AsDbKey, DbKey, EntryCursor, Keyspace, MemorySource, Pressure, Slot, Store,
+    StoreConfig, DEFAULT_TOMBSTONE_TTL_MS, HASH_SEED,
 };
 pub use ttl::{every, on_events};
 pub use value::Value;

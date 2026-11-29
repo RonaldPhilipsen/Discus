@@ -80,7 +80,8 @@ impl KeyMap {
     }
 
     /// The bucket count. A bucket index is below it. Removals never move other entries, and only
-    /// growth moves them, so an index stays a valid place to continue from.
+    /// growth and [`KeyMap::shrink_if_sparse`] move them, so an index stays a valid place to
+    /// continue from, or past the end after a shrink.
     pub(crate) fn num_buckets(&self) -> usize {
         self.table.num_buckets()
     }
@@ -88,5 +89,24 @@ impl KeyMap {
     /// The entry in bucket `index`, or `None` when the bucket is empty.
     pub(crate) fn bucket(&self, index: usize) -> Option<(&Bytes, &Entry)> {
         self.table.get_bucket(index).map(|(k, e)| (k, e))
+    }
+
+    /// Shrink the table when fewer than 1 in 8 of its buckets hold an entry, as Valkey shrinks a
+    /// sparse dict. A table never shrinks by itself, so after a burst of deletes or evictions its
+    /// empty slots stay allocated. The new table has room for twice the entries, so it does not
+    /// grow back at the next inserts, and never less than `MIN_CAPACITY`, so a key that comes and
+    /// goes does not allocate each time. Returns whether the table shrank.
+    pub(crate) fn shrink_if_sparse(&mut self) -> bool {
+        const MIN_CAPACITY: usize = 28;
+        let buckets = self.table.num_buckets();
+        if self.table.len() * 8 >= buckets || buckets <= MIN_CAPACITY * 2 {
+            return false;
+        }
+        let hasher = &self.hasher;
+        self.table
+            .shrink_to((self.table.len() * 2).max(MIN_CAPACITY), |(k, _)| {
+                hasher.hash_one(k.as_ref())
+            });
+        self.table.num_buckets() < buckets
     }
 }

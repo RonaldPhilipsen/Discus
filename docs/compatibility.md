@@ -216,10 +216,11 @@ limit without reading its replies stops being read until the replies drain. At t
 limit, the node closes a new connection at once. Before a connection meets the authentication
 policy, smaller request limits apply. See [security.md](security.md#limits-before-authentication).
 
-When the memory budget is full, a write evicts the least recently used entries from a small
-random sample. A single value larger than the whole budget returns
-`-OOM value larger than maxmemory` and evicts nothing. Counter state is never evicted. When it
-fills its share, a counter write that can grow it returns
+When the memory budget is full, a write evicts the least recently used entries from a small random
+sample. The budget counts the live heap of the process. A write that eviction cannot fit returns
+`-OOM command not allowed when used memory > 'maxmemory'.` A single value larger than the whole
+budget returns `-OOM value larger than maxmemory` and evicts nothing. Counter state is never
+evicted. When it fills its share, a counter write that can grow it returns
 `-OOM command not allowed when the counter reserve is full`.
 
 ## Build features

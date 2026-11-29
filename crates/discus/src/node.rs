@@ -246,6 +246,9 @@ impl Node {
             },
             wall,
         );
+        if crate::alloc::installed() {
+            store.set_memory_source(Box::new(crate::alloc::live_bytes));
+        }
         let id = config.node_id.unwrap_or_else(NodeId::random);
         let cluster_id = config.cluster_id.unwrap_or_else(ClusterId::mint);
         // A static node takes its client address only from the flag, because its peers list the
@@ -875,6 +878,22 @@ impl Node {
         stamp: Version,
         f: impl FnOnce(&mut Slot) -> R,
     ) -> R {
+        let (result, stored) = self.write_unrecorded(db, key, stamp, f);
+        if let Some(applied) = stored {
+            APPLIED.with(|a| a.set(Some(applied)));
+        }
+        result
+    }
+
+    /// [`Node::write`] without recording the applied stamp. An eviction runs inside the admit
+    /// of another command, so its stamp must not become the stamp of that command.
+    pub(crate) fn write_unrecorded<R>(
+        &self,
+        db: u32,
+        key: &Bytes,
+        stamp: Version,
+        f: impl FnOnce(&mut Slot) -> R,
+    ) -> (R, Option<Version>) {
         let (result, stored) = self.store.write_stamped(db, key, stamp, f);
         if let Some(applied) = stored {
             // The store raised the stamp past a newer stored version, so the clock observes it
@@ -883,12 +902,11 @@ impl Node {
             if applied != stamp {
                 let _ = self.hlc.observe(applied);
             }
-            APPLIED.with(|a| a.set(Some(applied)));
             if let Some(replicator) = self.replicator() {
                 replicator.written(self, db, key);
             }
         }
-        result
+        (result, stored)
     }
 
     pub fn next_conn_id(&self) -> u64 {

@@ -6,7 +6,7 @@ use std::ops::{Bound, RangeBounds};
 
 use bytes::Bytes;
 
-use crate::entry::ENTRY_OVERHEAD;
+use crate::entry::MEMBER_OVERHEAD;
 
 /// A score with a total order, so it can key a `BTreeSet`. NaN never enters a `ZSet`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,7 +123,7 @@ impl ZSet {
     pub fn byte_size(&self) -> u64 {
         self.scores
             .keys()
-            .map(|m| m.len() as u64 + 8 + ENTRY_OVERHEAD)
+            .map(|m| m.len() as u64 + 8 + MEMBER_OVERHEAD)
             .sum()
     }
 }

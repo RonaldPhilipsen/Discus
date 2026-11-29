@@ -16,9 +16,10 @@ const BUCKETS_PER_SAMPLE: usize = 16;
 
 impl Store {
     /// Sample up to `samples_per_shard` entries in each shard and remove the expired ones, and
-    /// remove every expired tombstone. Both cover every database. Returns the number of entries
-    /// removed. Each shard keeps a cursor of a database and a bucket index, so repeated sweeps
-    /// cover the whole shard over time, and a call reads only the buckets of its sample.
+    /// remove every expired tombstone, then shrink the maps that are mostly empty. All three cover
+    /// every database. Returns the number of entries removed. Each shard keeps a cursor of a
+    /// database and a bucket index, so repeated sweeps cover the whole shard over time, and a call
+    /// reads only the buckets of its sample.
     ///
     /// A removal moves no other entry, so the cursor stays in place. A map that grows during a
     /// round can move an entry behind the cursor, and the next round reads it. A sparse map stops
@@ -64,6 +65,11 @@ impl Store {
                 if self.take(&mut guard, db, &k).is_some() {
                     removed_total += 1;
                 }
+            }
+            // A shrink moves entries, so a cursor in a shrunk map can point past its end. The
+            // walk then goes on with the next database, and a later round reads the rest.
+            for (_, d) in &mut guard.dbs {
+                d.map.shrink_if_sparse();
             }
         }
         removed_total

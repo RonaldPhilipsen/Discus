@@ -393,13 +393,18 @@ fn info(node: &Node, _: &mut ConnState, cmd: &Command) -> Reply {
         "clients",
         &[format!("connected_clients:{}", node.connected_clients())],
     );
-    section(
-        "memory",
-        &[
-            format!("used_memory:{}", node.store.used_memory()),
-            format!("maxmemory:{}", node.config.max_memory),
-        ],
-    );
+    let mut memory = vec![
+        format!("used_memory:{}", node.store.used_memory()),
+        format!("used_memory_dataset:{}", node.store.used_memory_dataset()),
+        format!("maxmemory:{}", node.config.max_memory),
+    ];
+    if crate::alloc::installed() {
+        memory.push(format!(
+            "allocator_committed:{}",
+            crate::alloc::committed_bytes()
+        ));
+    }
+    section("memory", &memory);
     section(
         "stats",
         &[

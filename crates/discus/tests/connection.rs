@@ -63,6 +63,11 @@ async fn info_select_config_and_cluster() {
     assert!(info.contains("redis_version:7.2.0"), "{info:?}");
     assert!(info.contains("# discus"), "{info:?}");
     assert!(info.contains("# keyspace\r\n"), "{info:?}");
+    assert!(info.contains("used_memory_dataset:"), "{info:?}");
+    assert!(
+        !info.contains("allocator_committed:"),
+        "the test binary has no counting allocator: {info:?}"
+    );
     assert!(
         !info.contains("db0:"),
         "an empty database is not listed: {info:?}"

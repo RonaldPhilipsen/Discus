@@ -451,6 +451,7 @@ impl Server {
                 },
             );
         }
+        crate::memory_limit::spawn(&node, stop_background.clone());
         node.security.start(stop_background.clone());
         let admin_task = {
             let (node, stop) = (node.clone(), stop_background.clone());

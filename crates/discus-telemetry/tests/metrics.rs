@@ -100,6 +100,8 @@ fn store_stats_are_observed() {
         misses: 2,
         evictions: 3,
         used_memory: 1024,
+        dataset_memory: 512,
+        committed_memory: 2048,
         max_memory: 4096,
         keys: 5,
     });
@@ -109,6 +111,8 @@ fn store_stats_are_observed() {
         ("discus.keyspace.misses", 2.0),
         ("discus.evictions", 3.0),
         ("discus.memory.used", 1024.0),
+        ("discus.memory.dataset", 512.0),
+        ("discus.memory.committed", 2048.0),
         ("discus.memory.limit", 4096.0),
         ("discus.keys", 5.0),
     ] {
