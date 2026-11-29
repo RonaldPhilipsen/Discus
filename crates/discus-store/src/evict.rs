@@ -43,12 +43,13 @@ impl Store {
     /// entry, and no pressure or tombstone is left to give.
     ///
     /// A request larger than `max_memory` is refused up front, so one huge value cannot flush
-    /// the whole store. Callers must not hold a store lock while they call this.
+    /// the whole store. Room is made under [`Store::budget`], which a cap can lower below
+    /// `max_memory`. Callers must not hold a store lock while they call this.
     pub fn reserve(&self, bytes: u64) -> Admit {
-        let max = self.config.max_memory;
-        if bytes > max {
+        if bytes > self.config.max_memory {
             return Admit::TooLarge;
         }
+        let max = self.budget();
         // A node over the budget with only replica keys has nothing to evict. Freeing hints or
         // tombstones makes no key evictable, so one scan that finds nothing ends the scans for
         // this call. Without this, each freed tombstone costs one more scan of every shard.

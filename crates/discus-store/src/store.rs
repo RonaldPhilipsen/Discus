@@ -328,6 +328,9 @@ pub struct Store {
     pub(crate) pressure: OnceLock<Pressure>,
     pub(crate) evictor: OnceLock<Box<dyn crate::evict::Evictor>>,
     memory_source: OnceLock<MemorySource>,
+    /// A budget below `max_memory` that the owner sets, such as from the container memory
+    /// charge. `u64::MAX` when unset.
+    budget_cap: AtomicU64,
 }
 
 impl Store {
@@ -355,6 +358,7 @@ impl Store {
             pressure: OnceLock::new(),
             evictor: OnceLock::new(),
             memory_source: OnceLock::new(),
+            budget_cap: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -876,6 +880,20 @@ impl Store {
             .sum()
     }
 
+    /// The budget that [`Store::reserve`] makes room under: `max_memory`, or the cap from
+    /// [`Store::set_budget_cap`] when that is lower.
+    pub fn budget(&self) -> u64 {
+        self.config
+            .max_memory
+            .min(self.budget_cap.load(Ordering::Relaxed))
+    }
+
+    /// Lower the budget below `max_memory` until the next call. A cap above `max_memory` has no
+    /// effect.
+    pub fn set_budget_cap(&self, cap: u64) {
+        self.budget_cap.store(cap, Ordering::Relaxed);
+    }
+
     /// The memory the budget is compared with: the memory source when one is set, else
     /// [`Store::estimate`].
     pub fn used_memory(&self) -> u64 {
@@ -883,6 +901,15 @@ impl Store {
             Some(source) => source(),
             None => self.estimate(),
         }
+    }
+
+    /// Bytes of the hash table slots of every shard, empty slots included.
+    pub fn table_bytes(&self) -> u64 {
+        let slot = std::mem::size_of::<(Bytes, Entry)>() + 1;
+        self.shards
+            .iter()
+            .map(|s| (s.inner.read().num_buckets() * slot) as u64)
+            .sum()
     }
 
     /// Bytes of entries and tombstones alone.

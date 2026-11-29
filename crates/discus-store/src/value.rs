@@ -7,13 +7,17 @@ use bytes::Bytes;
 use crate::ZSet;
 
 /// A stored value. A collection is one value, mutated under the shard lock.
+///
+/// Every key holds an `Entry` inline in the hash table slot, and an empty slot is as large as a
+/// full one. So the collections are boxed: an inline `ZSet` made every slot 168 bytes, and a
+/// string key pays for the slot, not for its own size.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Str(Bytes),
-    Hash(HashMap<Bytes, Bytes>),
-    Set(HashSet<Bytes>),
-    ZSet(ZSet),
-    List(VecDeque<Bytes>),
+    Hash(Box<HashMap<Bytes, Bytes>>),
+    Set(Box<HashSet<Bytes>>),
+    ZSet(Box<ZSet>),
+    List(Box<VecDeque<Bytes>>),
 }
 
 impl Value {

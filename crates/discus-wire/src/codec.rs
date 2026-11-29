@@ -512,9 +512,9 @@ fn stored_of(s: fb::StoredEntry<'_>) -> Result<(DbKey, Entry), DecodeError> {
             while let (Some(k), Some(v)) = (it.next(), it.next()) {
                 h.insert(k, v);
             }
-            Value::Hash(h)
+            Value::Hash(Box::new(h))
         }
-        fb::ValueKind::SET => Value::Set(items.into_iter().collect()),
+        fb::ValueKind::SET => Value::Set(Box::new(items.into_iter().collect())),
         fb::ValueKind::ZSET => {
             let scores: Vec<f64> = s.scores().map(|v| v.iter().collect()).unwrap_or_default();
             if scores.len() != items.len() {
@@ -524,9 +524,9 @@ fn stored_of(s: fb::StoredEntry<'_>) -> Result<(DbKey, Entry), DecodeError> {
             for (m, score) in items.into_iter().zip(scores) {
                 z.insert(m, score);
             }
-            Value::ZSet(z)
+            Value::ZSet(Box::new(z))
         }
-        fb::ValueKind::LIST => Value::List(items.into()),
+        fb::ValueKind::LIST => Value::List(Box::new(items.into())),
         other => return Err(invalid(format!("unknown value kind {}", other.0))),
     };
     let version = version_of(
