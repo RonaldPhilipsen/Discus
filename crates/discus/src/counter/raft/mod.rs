@@ -521,7 +521,6 @@ mod tests {
     /// openraft applies entries in a task that outlives `Raft::shutdown`. Every write that a
     /// client saw succeed must still be in the final state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[allow(clippy::await_holding_lock)] // the held lock stops the apply worker
     async fn the_final_state_holds_every_acknowledged_write() {
         let link = Arc::new(MemLink::default());
         let budget = Arc::new(Budget::new(u64::MAX, None));
@@ -558,16 +557,26 @@ mod tests {
                 .collect();
             tokio::time::sleep(Duration::from_millis(30)).await;
             // The worker waits for this lock with committed entries in hand, and the stop
-            // races it for the lock.
-            let held = a.sm.lock();
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            let stop = {
+            // races it for the lock. The waiting worker blocks a runtime thread, which can
+            // leave nobody to drive the tokio timer, so a plain thread holds the lock and
+            // sleeps outside the runtime.
+            let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+            let holder = {
                 let a = a.clone();
-                tokio::spawn(async move { a.stop().await })
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let held = a.sm.lock();
+                    std::thread::sleep(Duration::from_millis(30));
+                    let a = a.clone();
+                    runtime.spawn(async move {
+                        let _ = stopped_tx.send(a.stop().await);
+                    });
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(held);
+                })
             };
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            drop(held);
-            let state = stop.await.unwrap();
+            let state = stopped_rx.await.unwrap();
+            holder.join().unwrap();
             let mut ok = 0;
             for w in writers {
                 ok += w.await.unwrap();
