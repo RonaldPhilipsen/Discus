@@ -12,13 +12,12 @@ use futures::{Stream, TryStreamExt};
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftLogStorage, RaftStateMachine};
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::{EntryPayload, OptionalSend, RaftLogReader, RaftSnapshotBuilder, StoredMembership};
-use openraft_legacy::network_v1::SnapshotReceiverFactory;
 use parking_lot::Mutex;
 
 use super::{Entry, LogId, TypeConfig, Vote};
 
-type SnapshotData = Cursor<Vec<u8>>;
-type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
+pub(super) type SnapshotData = Cursor<Vec<u8>>;
+pub(super) type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
 use crate::counter::budget::{Budget, Tracked};
 use crate::counter::state::{CounterState, Limits};
@@ -311,15 +310,6 @@ impl RaftStateMachine<TypeConfig> for SmStore {
             meta: meta.clone(),
             snapshot: Cursor::new(data.clone()),
         }))
-    }
-}
-
-/// A leader sends a snapshot in chunks, which the follower collects in memory.
-impl SnapshotReceiverFactory<TypeConfig> for SmStore {
-    type SnapshotReceiver = SnapshotData;
-
-    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotData, io::Error> {
-        Ok(Cursor::new(Vec::new()))
     }
 }
 

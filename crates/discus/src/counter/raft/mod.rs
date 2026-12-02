@@ -10,22 +10,22 @@ pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use discus_placement::NodeId;
 use discus_resp::{Command, Value};
-use discus_wire::{Message, RaftReply, Regime};
+use discus_wire::{Message, RaftReply, RaftSnapshot, Regime};
 use openraft::async_runtime::WatchReceiver;
 use openraft::{Config, Membership, RaftMetrics, ReadPolicy, ServerState, SnapshotPolicy};
-use openraft_legacy::network_v1::ChunkedSnapshotReceiver;
 use parking_lot::Mutex;
 
 use super::budget::Budget;
 use super::state::{CounterState, Limits};
 use network::{Contacts, NetFactory, RaftLink};
-use store::{LogStore, Sm, SmStore, RESTORE};
+use store::{LogStore, Sm, SmStore, Snapshot, RESTORE};
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -85,7 +85,6 @@ impl RaftTiming {
             election_timeout_max: 2 * self.election_ms.max(self.heartbeat_ms + 1),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(self.snapshot_entries.max(1)),
             max_in_snapshot_log_to_keep: 100,
-            snapshot_max_chunk_size: 1 << 20,
             ..Config::default()
         }
         .validate()
@@ -101,6 +100,13 @@ pub struct Replica {
     pub contacts: Arc<Contacts>,
     pub started: Instant,
     log: LogStore,
+    incoming: Mutex<Option<Incoming>>,
+}
+
+/// The chunks that arrived of the snapshot transfer `id`.
+struct Incoming {
+    id: String,
+    data: Vec<u8>,
 }
 
 impl Replica {
@@ -141,6 +147,7 @@ impl Replica {
             contacts,
             started: Instant::now(),
             log,
+            incoming: Mutex::new(None),
         })
     }
 
@@ -220,16 +227,58 @@ impl Replica {
                 Ok(r) => convert::vote_reply_to(&r),
                 Err(_) => RaftReply::refused(),
             },
-            Message::RaftSnapshot(s) => match convert::snapshot_of(s) {
-                Some(req) => match self.raft.install_snapshot(req).await {
-                    Ok(r) => convert::snapshot_reply_to(&r),
-                    Err(_) => RaftReply::refused(),
-                },
-                None => RaftReply::refused(),
-            },
+            Message::RaftSnapshot(s) => self.receive(s).await,
             _ => RaftReply::refused(),
         };
         Message::RaftReply(reply)
+    }
+
+    /// Collect one snapshot chunk in memory, and install the snapshot when the chunk is the
+    /// last. Each reply carries the vote of this replica, so a leader behind it stops early.
+    async fn receive(&self, s: RaftSnapshot) -> RaftReply {
+        let Some(meta) = convert::snapshot_meta_of(&s) else {
+            return RaftReply::refused();
+        };
+        let data = {
+            let mut incoming = self.incoming.lock();
+            // The first chunk of a transfer replaces an earlier transfer. A later chunk of an
+            // unknown transfer has nothing to continue.
+            if s.offset == 0 {
+                *incoming = Some(Incoming {
+                    id: s.snapshot_id.clone(),
+                    data: Vec::new(),
+                });
+            }
+            let Some(chunks) = incoming.as_mut().filter(|i| i.id == s.snapshot_id) else {
+                return RaftReply::refused();
+            };
+            if s.offset > chunks.data.len() as u64 {
+                return RaftReply::refused();
+            }
+            // A leader that got no reply sends the chunk again.
+            chunks.data.truncate(s.offset as usize);
+            chunks.data.extend_from_slice(&s.data);
+            if s.done {
+                incoming.take().map(|i| i.data)
+            } else {
+                None
+            }
+        };
+        let vote = match data {
+            Some(data) => {
+                let snapshot = Snapshot {
+                    meta,
+                    snapshot: Cursor::new(data),
+                };
+                let vote = convert::vote_of(s.vote);
+                match self.raft.install_full_snapshot(vote, snapshot).await {
+                    Ok(r) => r.vote,
+                    Err(_) => return RaftReply::refused(),
+                }
+            }
+            None => self.with_metrics(|m| m.vote),
+        };
+        convert::snapshot_reply_to(&vote)
     }
 
     pub(super) fn with_metrics<R>(&self, f: impl FnOnce(&RaftMetrics<TypeConfig>) -> R) -> R {
@@ -448,6 +497,113 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "{got} learners, not {want}");
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The receiving side of the chunk protocol, without a leader.
+    #[tokio::test]
+    async fn a_snapshot_arrives_in_chunks() {
+        use discus_wire::{RaftHeader, RaftOutcome};
+        use openraft::impls::leader_id_adv::LeaderId;
+        use openraft::type_config::alias::SnapshotMetaOf;
+        use openraft::StoredMembership;
+
+        let link = Arc::new(MemLink::default());
+        let budget = Arc::new(Budget::new(u64::MAX, None));
+        let r = replica(&link, 1, 50, &budget).await;
+        let mut state = CounterState::new();
+        state.apply(1, 0, &cmd(&["SET", "k", "v"]), &LIMITS);
+        let data = Bytes::from(state.encode());
+        let (half, end) = (data.len() / 2, data.len());
+        let leader = LeaderId {
+            term: 1,
+            node_id: 9,
+        };
+        let log_id = LogId::new(leader, 5);
+        let peers = Membership::new(
+            vec![BTreeSet::from([9])],
+            BTreeMap::from([(9, Peer::default())]),
+        )
+        .unwrap();
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(log_id),
+            last_membership: StoredMembership::new(Some(log_id), peers),
+        };
+        let header = RaftHeader {
+            group: 0,
+            regime: regime(),
+            target: r.replica,
+        };
+        let vote = Vote::new_committed(1, 9);
+        let send = |id: &'static str, from: usize, to: usize| {
+            let chunk = data.slice(from..to);
+            let chunk =
+                convert::snapshot_to(header, &vote, &meta, id, from as u64, chunk, to == end);
+            let r = r.clone();
+            async move {
+                let reply = r.handle(Message::RaftSnapshot(chunk)).await;
+                matches!(reply, Message::RaftReply(r) if r.outcome != RaftOutcome::Refused)
+            }
+        };
+        // A later chunk of a transfer whose first chunk never arrived.
+        assert!(!send("a", half, end).await);
+        assert!(send("a", 0, half).await);
+        // A chunk of another transfer, and a chunk past the bytes that arrived.
+        assert!(!send("b", half, end).await);
+        assert!(!send("a", half + 1, end).await);
+        // The same chunk again, as after a lost reply.
+        assert!(send("a", 0, half).await);
+        assert_eq!(r.sm.lock().installed, 0);
+        assert!(send("a", half, end).await);
+        assert_eq!(r.sm.lock().installed, 1);
+        wait_applied(&r, "k", "v").await;
+        // The transfer ended, so its last chunk has nothing to continue.
+        assert!(!send("a", half, end).await);
+        r.shutdown().await;
+    }
+
+    /// A snapshot above `SNAPSHOT_CHUNK` goes out in several `RAFT_SNAPSHOT` messages.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_snapshot_reaches_a_learner() {
+        let link = Arc::new(MemLink::default());
+        let budget = Arc::new(Budget::new(u64::MAX, None));
+        let a = replica(&link, 1, 50, &budget).await;
+        let big = "v".repeat(900 << 10);
+        let mut initial = CounterState::new();
+        for i in 0..4 {
+            initial.apply(1, 0, &cmd(&["SET", &format!("k{i}"), &big]), &LIMITS);
+        }
+        assert!(initial.encode().len() > 3 * network::SNAPSHOT_CHUNK);
+        a.bootstrap(NodeId::from_u128(1), &initial, 5, Duration::from_secs(30))
+            .await
+            .unwrap();
+        // The log must lose the restore entry, so only a snapshot can carry the state.
+        for _ in 0..300 {
+            a.raft
+                .client_write(Op {
+                    stamp_ms: 10,
+                    db: 0,
+                    command: cmd(&["INCR", "cnt:x"]),
+                })
+                .await
+                .unwrap();
+        }
+        let b = replica(&link, 2, 50, &budget).await;
+        a.raft
+            .add_learner(
+                b.replica,
+                Peer {
+                    node: NodeId::from_u128(2),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        wait_applied(&b, "cnt:x", "300").await;
+        wait_applied(&b, "k3", &big).await;
+        assert!(b.sm.lock().installed >= 1, "the learner got no snapshot");
+        for r in [&a, &b] {
+            r.shutdown().await;
         }
     }
 

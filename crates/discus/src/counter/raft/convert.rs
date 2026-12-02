@@ -8,10 +8,9 @@ use discus_wire::{
     RaftPayload, RaftReply, RaftSnapshot, RaftVote, RaftVoteReq,
 };
 use openraft::impls::leader_id_adv::LeaderId;
-use openraft::raft::{AppendEntriesRequest, AppendResult, VoteRequest, VoteResponse};
-use openraft::raft::{AppendEntriesResponse, AppendError};
+use openraft::raft::{AppendEntriesRequest, AppendError, AppendResult, VoteRequest, VoteResponse};
+use openraft::type_config::alias::SnapshotMetaOf;
 use openraft::{EntryPayload, Membership, StoredMembership};
-use openraft_legacy::network_v1::{InstallSnapshotRequest, InstallSnapshotResponse, SnapshotMeta};
 
 use super::{Entry, LogId, Op, Peer, Peers, TypeConfig, Vote};
 use crate::counter::state::parse_command;
@@ -156,13 +155,22 @@ pub fn append_reply_to(r: &AppendResult<TypeConfig>, sent: Option<LogId>) -> Raf
     }
 }
 
-/// `None` for a refusal.
-pub fn append_reply_of(r: RaftReply) -> Option<AppendEntriesResponse<TypeConfig>> {
+/// The follower's result for a request that follows `prev` and ends at `last`. The reply carries
+/// no log ID for a full accept or a conflict, so both come from the request. `None` for a
+/// refusal, and for a conflict without `prev`, which no follower reports.
+pub fn append_reply_of(
+    r: RaftReply,
+    prev: Option<LogId>,
+    last: Option<LogId>,
+) -> Option<AppendResult<TypeConfig>> {
     Some(match r.outcome {
-        RaftOutcome::Ok => AppendEntriesResponse::Success,
-        RaftOutcome::Partial => AppendEntriesResponse::PartialSuccess(r.last.map(log_of)),
-        RaftOutcome::Conflict => AppendEntriesResponse::Conflict,
-        RaftOutcome::HigherVote => AppendEntriesResponse::HigherVote(vote_of(r.vote)),
+        RaftOutcome::Ok => Ok(last),
+        RaftOutcome::Partial => Ok(r.last.map(log_of)),
+        RaftOutcome::Conflict => Err(AppendError::Conflict {
+            log_id: prev?,
+            hint: None,
+        }),
+        RaftOutcome::HigherVote => Err(AppendError::HigherVote(vote_of(r.vote))),
         RaftOutcome::Refused => return None,
     })
 }
@@ -201,54 +209,55 @@ pub fn vote_reply_of(r: RaftReply) -> Option<VoteResponse<TypeConfig>> {
     })
 }
 
-pub fn snapshot_to(header: RaftHeader, r: InstallSnapshotRequest<TypeConfig>) -> RaftSnapshot {
+/// One chunk of the snapshot transfer `id`: the bytes of the snapshot from `offset`.
+pub fn snapshot_to(
+    header: RaftHeader,
+    vote: &Vote,
+    meta: &SnapshotMetaOf<TypeConfig>,
+    id: &str,
+    offset: u64,
+    data: Bytes,
+    done: bool,
+) -> RaftSnapshot {
     RaftSnapshot {
         header,
-        vote: vote_to(&r.vote),
-        last: r.meta.last_log_id.as_ref().map(log_to),
-        membership_log: r.meta.last_membership.log_id().as_ref().map(log_to),
-        membership: membership_to(r.meta.last_membership.membership()),
-        snapshot_id: r.meta.snapshot_id,
-        offset: r.offset,
-        data: Bytes::from(r.data),
-        done: r.done,
+        vote: vote_to(vote),
+        last: meta.last_log_id.as_ref().map(log_to),
+        membership_log: meta.last_membership.log_id().as_ref().map(log_to),
+        membership: membership_to(meta.last_membership.membership()),
+        snapshot_id: id.into(),
+        offset,
+        data,
+        done,
     }
 }
 
 /// `None` when the membership is invalid.
-pub fn snapshot_of(s: RaftSnapshot) -> Option<InstallSnapshotRequest<TypeConfig>> {
-    Some(InstallSnapshotRequest {
-        vote: vote_of(s.vote),
-        meta: SnapshotMeta {
-            last_log_id: s.last.map(log_of),
-            last_membership: StoredMembership::new(
-                s.membership_log.map(log_of),
-                membership_of(s.membership)?,
-            ),
-            snapshot_id: s.snapshot_id,
-        },
-        offset: s.offset,
-        data: Vec::from(s.data),
-        done: s.done,
+pub fn snapshot_meta_of(s: &RaftSnapshot) -> Option<SnapshotMetaOf<TypeConfig>> {
+    Some(SnapshotMetaOf::<TypeConfig> {
+        last_log_id: s.last.map(log_of),
+        last_membership: StoredMembership::new(
+            s.membership_log.map(log_of),
+            membership_of(s.membership.clone())?,
+        ),
     })
 }
 
-pub fn snapshot_reply_to(r: &InstallSnapshotResponse<TypeConfig>) -> RaftReply {
+/// The reply to a snapshot chunk: the vote of the follower.
+pub fn snapshot_reply_to(vote: &Vote) -> RaftReply {
     RaftReply {
         outcome: RaftOutcome::Ok,
-        vote: vote_to(&r.vote),
+        vote: vote_to(vote),
         granted: false,
         last: None,
     }
 }
 
-pub fn snapshot_reply_of(r: RaftReply) -> Option<InstallSnapshotResponse<TypeConfig>> {
+pub fn snapshot_reply_of(r: RaftReply) -> Option<Vote> {
     if r.outcome == RaftOutcome::Refused {
         return None;
     }
-    Some(InstallSnapshotResponse {
-        vote: vote_of(r.vote),
-    })
+    Some(vote_of(r.vote))
 }
 
 #[cfg(test)]
@@ -341,30 +350,27 @@ mod tests {
         assert_eq!(back.entries, append.entries);
 
         let sent = Some(log_id(20));
-        for (result, want) in [
-            (Ok(sent), AppendEntriesResponse::Success),
-            (
-                Ok(Some(lid)),
-                AppendEntriesResponse::PartialSuccess(Some(lid)),
-            ),
-            (Ok(None), AppendEntriesResponse::PartialSuccess(None)),
-            (
-                Err(AppendError::Conflict {
-                    log_id: lid,
-                    hint: None,
-                }),
-                AppendEntriesResponse::Conflict,
-            ),
-            (
-                Err(AppendError::HigherVote(Vote::new(9, 1))),
-                AppendEntriesResponse::HigherVote(Vote::new(9, 1)),
-            ),
+        let conflict = Err(AppendError::Conflict {
+            log_id: lid,
+            hint: None,
+        });
+        for result in [
+            Ok(sent),
+            Ok(Some(lid)),
+            Ok(None),
+            conflict.clone(),
+            Err(AppendError::HigherVote(Vote::new(9, 1))),
         ] {
-            assert_eq!(append_reply_of(append_reply_to(&result, sent)), Some(want));
+            let reply = append_reply_to(&result, sent);
+            assert_eq!(append_reply_of(reply, Some(lid), sent), Some(result));
         }
         assert_eq!(
-            append_reply_of(append_reply_to(&Ok(None), None)),
-            Some(AppendEntriesResponse::Success)
+            append_reply_of(append_reply_to(&Ok(None), None), None, None),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            append_reply_of(append_reply_to(&conflict, sent), None, sent),
+            None
         );
 
         let vote = VoteRequest::new(Vote::new(5, 7), Some(lid));
@@ -377,24 +383,23 @@ mod tests {
         };
         assert_eq!(vote_reply_of(vote_reply_to(&reply)), Some(reply));
 
-        let snap = InstallSnapshotRequest::<TypeConfig> {
-            vote: Vote::new_committed(6, 1),
-            meta: SnapshotMeta {
-                last_log_id: Some(lid),
-                last_membership: StoredMembership::new(Some(lid), membership()),
-                snapshot_id: "17-1".into(),
-            },
-            offset: 4096,
-            data: vec![1, 2, 3],
-            done: true,
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(lid),
+            last_membership: StoredMembership::new(Some(lid), membership()),
         };
-        let back = snapshot_of(snapshot_to(header(), snap.clone()));
-        assert_eq!(back, Some(snap));
-        let reply = InstallSnapshotResponse {
-            vote: Vote::new(6, 1),
-        };
-        assert_eq!(snapshot_reply_of(snapshot_reply_to(&reply)), Some(reply));
-        assert_eq!(append_reply_of(RaftReply::refused()), None);
+        let vote = Vote::new_committed(6, 1);
+        let data = Bytes::from_static(&[1, 2, 3]);
+        let chunk = snapshot_to(header(), &vote, &meta, "17-1", 4096, data.clone(), true);
+        assert_eq!(snapshot_meta_of(&chunk), Some(meta));
+        assert_eq!(vote_of(chunk.vote), vote);
+        assert_eq!(
+            (chunk.header, chunk.snapshot_id.as_str(), chunk.offset),
+            (header(), "17-1", 4096)
+        );
+        assert_eq!((chunk.data, chunk.done), (data, true));
+        assert_eq!(snapshot_reply_of(snapshot_reply_to(&vote)), Some(vote));
+        assert_eq!(snapshot_reply_of(RaftReply::refused()), None);
+        assert_eq!(append_reply_of(RaftReply::refused(), None, None), None);
     }
 
     #[test]
