@@ -1,24 +1,26 @@
 //! The Raft network: openraft RPCs as `RAFT_*` messages on the bulk lane (spec section 13.2).
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use discus_placement::NodeId;
 use discus_wire::{Message, RaftHeader, RaftReply, Regime};
 use futures::future::BoxFuture;
-use openraft::errors::{RPCError, RaftError, Unreachable};
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, VoteRequest, VoteResponse};
-use openraft::AnyError;
-use openraft_legacy::network_v1::{
-    Adapter, InstallSnapshotError, InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork,
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
+use openraft::{AnyError, OptionalSend};
 use parking_lot::Mutex;
 
 use super::convert;
-use super::{Peer, TypeConfig};
+use super::store::{Snapshot, SnapshotData};
+use super::{Peer, TypeConfig, Vote};
 
 /// Sends one counter message to a node and returns its reply. The node implements it over the
 /// transport, and tests implement it in memory.
@@ -74,15 +76,11 @@ pub struct NetFactory {
     pub contacts: Arc<Contacts>,
 }
 
-/// The leader sends a snapshot in chunks of `snapshot_max_chunk_size`, as `RAFT_SNAPSHOT` carries
-/// one chunk. `openraft-legacy` keeps that protocol of openraft 0.9.
-pub type NetConn = Adapter<TypeConfig, NetClient, Cursor<Vec<u8>>>;
-
 impl RaftNetworkFactory<TypeConfig> for NetFactory {
-    type Network = NetConn;
+    type Network = NetClient;
 
-    async fn new_client(&mut self, target: u64, node: &Peer) -> NetConn {
-        Adapter::new(NetClient {
+    async fn new_client(&mut self, target: u64, node: &Peer) -> NetClient {
+        NetClient {
             link: self.link.clone(),
             header: RaftHeader {
                 group: self.group,
@@ -91,7 +89,7 @@ impl RaftNetworkFactory<TypeConfig> for NetFactory {
             },
             to: node.node,
             contacts: self.contacts.clone(),
-        })
+        }
     }
 }
 
@@ -99,12 +97,14 @@ impl RaftNetworkFactory<TypeConfig> for NetFactory {
 /// A single larger entry still goes alone.
 pub const APPEND_BYTES: u64 = 4 << 20;
 
-/// The part of `rpc` whose entries fit in `limit` bytes, at least one entry, and the last log
-/// ID that it sends when it leaves entries out.
+/// The data bytes of one `RAFT_SNAPSHOT`: the leader sends a snapshot in chunks of this size.
+pub const SNAPSHOT_CHUNK: usize = 1 << 20;
+
+/// The part of `rpc` whose entries fit in `limit` bytes, at least one entry.
 fn split_append(
     mut rpc: AppendEntriesRequest<TypeConfig>,
     limit: u64,
-) -> (AppendEntriesRequest<TypeConfig>, Option<super::LogId>) {
+) -> AppendEntriesRequest<TypeConfig> {
     let mut total = 0;
     let keep = rpc
         .entries
@@ -114,14 +114,10 @@ fn split_append(
             total > limit
         })
         .map(|i| i.max(1));
-    match keep {
-        Some(n) if n < rpc.entries.len() => {
-            rpc.entries.truncate(n);
-            let last = rpc.entries.last().map(|e| e.log_id);
-            (rpc, last)
-        }
-        _ => (rpc, None),
+    if let Some(n) = keep {
+        rpc.entries.truncate(n);
     }
+    rpc
 }
 
 pub struct NetClient {
@@ -131,19 +127,19 @@ pub struct NetClient {
     contacts: Arc<Contacts>,
 }
 
-fn unreachable<E: std::error::Error>(why: impl std::fmt::Display) -> RPCError<TypeConfig, E> {
+fn unreachable(why: impl std::fmt::Display) -> RPCError<TypeConfig> {
     RPCError::Unreachable(Unreachable::new(&AnyError::error(why.to_string())))
 }
 
 impl NetClient {
     /// One RPC: send `message`, read the reply with `of`, and count the contact.
-    #[allow(clippy::result_large_err)] // the error type of `RaftNetwork`
-    async fn rpc<R, E: std::error::Error>(
+    #[allow(clippy::result_large_err)] // the error type of `RaftNetworkV2`
+    async fn rpc<R>(
         &self,
         message: Message,
         option: &RPCOption,
-        of: fn(RaftReply) -> Option<R>,
-    ) -> Result<R, RPCError<TypeConfig, E>> {
+        of: impl FnOnce(RaftReply) -> Option<R>,
+    ) -> Result<R, RPCError<TypeConfig>> {
         // A live replica also refuses a snapshot chunk that does not fit, so only the other
         // RPCs prove that the replica is gone.
         let definite = !matches!(message, Message::RaftSnapshot(_));
@@ -170,50 +166,82 @@ impl NetClient {
     }
 }
 
-impl RaftNetwork<TypeConfig> for NetClient {
+impl RaftNetworkV2<TypeConfig> for NetClient {
+    type SnapshotData = SnapshotData;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
-    {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         // openraft 0.10 bounds a batch by entry count only and has no "payload too large"
-        // error. A batch past `APPEND_BYTES` goes out in part, and `PartialSuccess` makes
-        // openraft send the rest next.
-        let (rpc, sent) = split_append(rpc, APPEND_BYTES);
+        // error. A batch past `APPEND_BYTES` goes out in part. The result then names the last
+        // log ID that went out, and openraft sends the rest next.
+        let rpc = split_append(rpc, APPEND_BYTES);
+        let (prev, last) = (rpc.prev_log_id, rpc.last_log_id());
         let message = Message::RaftAppend(convert::append_to(self.header, &rpc));
-        match self.rpc(message, &option, convert::append_reply_of).await? {
-            AppendEntriesResponse::Success if sent.is_some() => {
-                Ok(AppendEntriesResponse::PartialSuccess(sent))
-            }
-            reply => Ok(reply),
-        }
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<TypeConfig>,
-        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
-    > {
-        let message = Message::RaftSnapshot(convert::snapshot_to(self.header, rpc));
-        self.rpc(message, &option, convert::snapshot_reply_of).await
+        self.rpc(message, &option, |r| {
+            convert::append_reply_of(r, prev, last)
+        })
+        .await
     }
 
     async fn vote(
         &mut self,
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let message = Message::RaftVote(convert::vote_req_to(self.header, &rpc));
         self.rpc(message, &option, convert::vote_reply_of).await
     }
 
-    /// The constant 500 ms of openraft 0.9. The `openraft-legacy` default is 200 ms.
-    fn backoff(&self) -> Backoff {
-        Backoff::new(std::iter::repeat(Duration::from_millis(500)))
+    /// Send the snapshot in chunks, as `RAFT_SNAPSHOT` carries one chunk (spec section 13.2).
+    /// The follower installs it when it has the last chunk. A chunk that fails ends the
+    /// transfer, and openraft starts a new one after the backoff.
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        // A new ID for each transfer, so the follower never joins the chunks of two transfers.
+        let id = format!(
+            "{}-{:x}",
+            snapshot.meta.last_log_id.map_or(0, |l| l.index),
+            fastrand::u64(..)
+        );
+        let data = Bytes::from(snapshot.snapshot.into_inner());
+        let mut cancel = std::pin::pin!(cancel);
+        let mut offset = 0;
+        loop {
+            let end = data.len().min(offset + SNAPSHOT_CHUNK);
+            let done = end == data.len();
+            let message = Message::RaftSnapshot(convert::snapshot_to(
+                self.header,
+                &vote,
+                &snapshot.meta,
+                &id,
+                offset as u64,
+                data.slice(offset..end),
+                done,
+            ));
+            let theirs = tokio::select! {
+                closed = &mut cancel => return Err(closed.into()),
+                reply = self.rpc(message, &option, convert::snapshot_reply_of) => reply?,
+            };
+            // openraft takes a reply without a higher vote as proof of the install, so only
+            // a higher vote can end the transfer early.
+            if done || theirs > vote {
+                return Ok(SnapshotResponse::new(theirs));
+            }
+            offset = end;
+        }
+    }
+
+    /// The constant 500 ms of openraft 0.9.
+    fn backoff(&self) -> Option<Backoff> {
+        Some(Backoff::new(std::iter::repeat(Duration::from_millis(500))))
     }
 }
 
@@ -255,19 +283,15 @@ mod tests {
     #[test]
     fn a_large_batch_goes_out_in_part() {
         let mb = 1 << 20;
-        let (rpc, sent) = split_append(append(&[mb; 10]), 4 * mb as u64);
-        assert_eq!(rpc.entries.len(), 3);
-        assert_eq!(sent.map(|l| l.index), Some(3));
+        let rpc = split_append(append(&[mb; 10]), 4 * mb as u64);
+        assert_eq!(rpc.last_log_id().map(|l| l.index), Some(3));
         // One entry above the limit still goes, alone.
-        let (rpc, sent) = split_append(append(&[8 * mb, mb]), 4 * mb as u64);
-        assert_eq!(rpc.entries.len(), 1);
-        assert_eq!(sent.map(|l| l.index), Some(1));
-        let (rpc, sent) = split_append(append(&[mb, mb]), 4 * mb as u64);
+        let rpc = split_append(append(&[8 * mb, mb]), 4 * mb as u64);
+        assert_eq!(rpc.last_log_id().map(|l| l.index), Some(1));
+        let rpc = split_append(append(&[mb, mb]), 4 * mb as u64);
         assert_eq!(rpc.entries.len(), 2);
-        assert_eq!(sent, None);
-        let (rpc, sent) = split_append(append(&[8 * mb]), 4 * mb as u64);
+        let rpc = split_append(append(&[8 * mb]), 4 * mb as u64);
         assert_eq!(rpc.entries.len(), 1);
-        assert_eq!(sent, None);
     }
 
     #[test]
