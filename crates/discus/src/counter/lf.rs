@@ -153,10 +153,14 @@ impl LfLeader {
     /// Stop the leader and return its final state. The seal and the copy take one lock, so the
     /// state holds every write that this leader acknowledged.
     pub fn seal(&self) -> CounterState {
+        let state = {
+            let mut core = self.core.lock();
+            core.sealed = true;
+            core.state.get().clone()
+        };
+        // After the seal, so a writer that sees the stop also sees the seal.
         self.stop();
-        let mut core = self.core.lock();
-        core.sealed = true;
-        core.state.get().clone()
+        state
     }
 
     pub fn holds_expired(&self, now_ms: u64) -> bool {
@@ -250,10 +254,22 @@ impl LfLeader {
         if follower {
             self.wake.notify_one();
             let mut acked = self.acked.subscribe();
-            let ok = tokio::time::timeout(wait, acked.wait_for(|a| *a >= seq))
+            let wait_ack = async {
+                tokio::select! {
+                    biased;
+                    r = acked.wait_for(|a| *a >= seq) => r.is_ok(),
+                    () = self.stop.cancelled() => false,
+                }
+            };
+            let ok = tokio::time::timeout(wait, wait_ack)
                 .instrument(crate::telemetry::counter_sync_span())
                 .await;
-            if !matches!(ok, Ok(Ok(_))) {
+            if !matches!(ok, Ok(true)) && *self.acked.borrow() < seq {
+                // A sealed state moves on to the next role with this write in it. Without a seal
+                // the state is dropped, and the follower may never have received the op.
+                if self.stop.is_cancelled() && !self.core.lock().sealed {
+                    return Err(Refusal::InDoubt);
+                }
                 self.lagging.store(true, Ordering::Release);
             }
         }
@@ -600,6 +616,38 @@ mod tests {
         let ack = g.on_sync(&part(9, &data, 2 * third, data.len(), true), &LIMITS);
         assert!(ack.need_snapshot);
         assert_eq!(g.state().len(), 0);
+    }
+
+    /// A leader that leaves drops its state without a seal, and the follower takes over without
+    /// the ops that it never got. A write that waits for such an op is in doubt, not done.
+    #[tokio::test]
+    async fn a_write_that_a_stopped_leader_never_sent_is_in_doubt() {
+        let budget = Arc::new(Budget::new(u64::MAX, None));
+        let l = LfLeader::new(
+            Regime::default(),
+            CounterState::new(),
+            &budget,
+            None,
+            Duration::ZERO,
+        );
+        l.set_follower(Some(NodeId::from_u128(2)));
+        let write = tokio::spawn({
+            let l = l.clone();
+            async move {
+                let incr = cmd(&["INCR", "cnt:x"]);
+                l.execute(Kind::Incr, 0, &incr, 1, &LIMITS, Duration::from_secs(60))
+                    .await
+            }
+        });
+        while l.core.lock().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        l.stop();
+        let reply = tokio::time::timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the write still waits after the stop")
+            .unwrap();
+        assert_eq!(reply, Err(Refusal::InDoubt));
     }
 
     /// The up switch copies the state of a leader while writers run. A write that passed the
