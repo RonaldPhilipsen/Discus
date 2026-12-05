@@ -158,7 +158,10 @@ impl MockIdp {
                 let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
                 EncodingKey::from_rsa_pem(kp.serialize_pem().as_bytes()).unwrap()
             }
-            _ => EncodingKey::from_ec_der(&rcgen::KeyPair::generate().unwrap().serialize_der()),
+            _ => {
+                let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+                EncodingKey::from_ec_der(&kp.serialize_der())
+            }
         };
         let mut jwk = serde_json::to_value(Jwk::from_encoding_key(&enc, alg).unwrap()).unwrap();
         jwk["kid"] = json!(kid);

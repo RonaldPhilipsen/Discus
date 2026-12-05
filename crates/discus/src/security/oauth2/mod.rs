@@ -528,7 +528,7 @@ mod tests {
     }
 
     fn es256(kid: &str) -> TestKey {
-        let kp = rcgen::KeyPair::generate().unwrap();
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let enc = EncodingKey::from_ec_der(&kp.serialize_der());
         key(enc, Algorithm::ES256, kid)
     }
