@@ -634,5 +634,5 @@ async fn a_closed_connection_ends_its_wait() {
     );
     let mut conn = c.nodes[0].redis().await;
     let _: () = conn.set(c.key_on(2, "after"), "v").await.unwrap();
-    assert_eq!(wait(&mut conn, 0, 0).await.0, 2);
+    assert_eq!(wait(&mut conn, 2, LONG).await.0, 2);
 }
