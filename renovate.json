@@ -20,6 +20,18 @@
         "pinDigest"
       ],
       "automerge": true
+    },
+    {
+      "description": [
+        "Update the tikv-jemalloc crates together: they link the same native library, so Cargo rejects mixed versions"
+      ],
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "tikv-jemalloc*"
+      ],
+      "groupName": "tikv-jemalloc"
     }
   ]
 }
