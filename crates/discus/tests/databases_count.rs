@@ -9,7 +9,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::gossip::{fill, hits, refs, start_each, wait_agreed, wait_until, GossipNode, Net};
+use common::gossip::{
+    fill, hits, refs, start_each, wait_agreed, wait_idle, wait_until, GossipNode, Net,
+};
 use redis::AsyncCommands;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -131,18 +133,6 @@ fn advertised(nodes: &[GossipNode], raised: &[&GossipNode], n: u32) -> bool {
     })
 }
 
-async fn wait_idle(nodes: &[&GossipNode]) {
-    let idle = wait_until(LONG, || {
-        nodes.iter().all(|n| {
-            n.node
-                .replicator()
-                .is_none_or(|r| !r.handoff_pending() && !r.scanning())
-        })
-    })
-    .await;
-    assert!(idle, "a handoff did not finish");
-}
-
 /// Raise the count of the three nodes of [`cluster_with_files`] to 3 and wait for every node.
 async fn raise_all(nodes: &[GossipNode], files: &[PathBuf]) {
     for f in files {
@@ -240,7 +230,7 @@ async fn a_rolling_replacement_from_one_to_three_keeps_database_zero() {
             "SELECT 2 opened while the fresh node joined"
         );
         wait_agreed(&refs(&nodes), LONG).await;
-        wait_idle(&refs(&nodes)).await;
+        wait_idle(&refs(&nodes), LONG).await;
         assert!(
             stays_out_of_range(&refs(&nodes), 2, Duration::from_secs(3)).await,
             "SELECT 2 opened while an old node is a member"
@@ -248,7 +238,7 @@ async fn a_rolling_replacement_from_one_to_three_keeps_database_zero() {
         let old = nodes.remove(0);
         old.shutdown.cancel();
         wait_agreed(&refs(&nodes), LONG).await;
-        wait_idle(&refs(&nodes)).await;
+        wait_idle(&refs(&nodes), LONG).await;
         if nodes.iter().any(|n| n.node.databases.local() == 1) {
             assert!(
                 stays_out_of_range(&refs(&nodes), 2, Duration::from_secs(3)).await,
