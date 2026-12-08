@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::gossip::{refs, wait_agreed, wait_until, GossipNode, Net};
+use common::gossip::{refs, wait_agreed, wait_idle, wait_until, GossipNode, Net};
 use common::run_in;
 use discus_resp::Value;
 use discus_wire::{encode_command, Forward, ForwardMode, Message, TraceContext};
@@ -508,6 +508,8 @@ async fn a_move_and_a_copy_read_their_own_write_in_the_target_database() {
             ],
         )
         .await;
+    // With a handoff open, the primary of `dst` would fetch the stale copy and refuse the `COPY`.
+    wait_idle(&refs(&nodes), Duration::from_secs(30)).await;
     let (k, src, dst) = (
         key_replicated_on(&nodes, 0, "mv"),
         key_on(&nodes, 1, "src"),

@@ -333,6 +333,20 @@ pub async fn wait_agreed(nodes: &[&GossipNode], timeout: Duration) {
     );
 }
 
+/// Wait until no handoff runs on `nodes`. Until then, a primary that misses a key asks its previous
+/// owners, so an entry planted on one node can reach another.
+pub async fn wait_idle(nodes: &[&GossipNode], timeout: Duration) {
+    let idle = wait_until(timeout, || {
+        nodes.iter().all(|n| {
+            n.node
+                .replicator()
+                .is_none_or(|r| !r.handoff_pending() && !r.scanning())
+        })
+    })
+    .await;
+    assert!(idle, "a handoff did not finish");
+}
+
 /// Every node in `nodes` is NORMAL, in one cluster, with one epoch that lists exactly them.
 pub fn agreed(nodes: &[&GossipNode]) -> bool {
     let first = nodes[0].node.epochs().current().clone();
