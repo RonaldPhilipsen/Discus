@@ -12,5 +12,5 @@ bytes = "1"
 discus-placement = { path = "../discus-placement" }
 discus-resp = { path = "../discus-resp" }
 discus-store = { path = "../discus-store" }
-flatbuffers = "=25.12.19"
+flatbuffers = "=26.12.11"
 thiserror = "2"
