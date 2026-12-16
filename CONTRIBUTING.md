@@ -38,8 +38,8 @@ When a pull request with a version-raising title merges into `main`, the
 release workflow runs. It calculates the version and builds two Docker images.
 It pushes them to `ghcr.io/ronaldphilipsen/discus` with the version as tag, and
 with the version and the suffix `-pyroscope`. The second image contains the
-CPU profiler for benchmarks. The workflow then pushes the Helm chart and
-creates a GitHub release.
+CPU profiler for benchmarks. The workflow then pushes the Helm chart, creates a
+release on Forgejo, and copies that release to GitHub.
 
 ### Release candidates
 
@@ -47,8 +47,8 @@ A release candidate is a test release of an open pull request. To publish one,
 add the label `release-candidate` to the pull request. The title must raise the
 version, so a `docs:` or `chore:` pull request publishes nothing. The release
 workflow pushes the two images and the chart with the next version and an `-rc`
-suffix. It also creates a Git tag on the head of the pull request and a GitHub
-release that is marked as a prerelease.
+suffix. It also creates a Git tag on the head of the pull request and a release
+that is marked as a prerelease.
 
 For example, a `feat:` pull request after `0.4.9` publishes `0.5.0-rc0`. Each
 new push to the pull request publishes the next number: `0.5.0-rc1`, then
@@ -65,27 +65,32 @@ release workflow stops, and it publishes no image, chart, tag, or release.
 
 Each image has an SBOM (a list of the software in the image) and a provenance
 attestation (a record of how the image was built). The release workflow signs
-both images and the chart with cosign keyless signing. Keyless signing uses no
-private key. Sigstore gives the workflow a short-lived certificate for its
-GitHub identity, and it records each signature in a public log. Older
-releases have no signature.
+both images and the chart with a cosign key. The public key is in
+[cosign.pub](cosign.pub).
 
-To verify a release, use cosign 3. The certificate identity is the release
-workflow on `main`:
+To verify a release after `0.9.5`, or a release candidate, use cosign 3 with the
+public key. Replace `<version>` with the version of the release:
+
+```sh
+cosign verify ghcr.io/ronaldphilipsen/discus:<version> --key cosign.pub
+cosign verify ghcr.io/ronaldphilipsen/charts/discus:<version> --key cosign.pub
+```
+
+The image with the suffix `-pyroscope` uses the same command.
+
+GitHub built the releases up to `0.9.5`. Their signatures have no key, because
+Sigstore gave the workflow a short-lived certificate for its GitHub identity.
+The oldest releases have no signature. To verify one of the others, use that
+identity:
 
 ```sh
 workflow=https://github.com/RonaldPhilipsen/Discus/.github/workflows/release.yaml
 issuer=https://token.actions.githubusercontent.com
-cosign verify ghcr.io/ronaldphilipsen/discus:0.7.1 \
+cosign verify ghcr.io/ronaldphilipsen/discus:0.9.5 \
   --certificate-identity "$workflow@refs/heads/main" --certificate-oidc-issuer "$issuer"
-cosign verify ghcr.io/ronaldphilipsen/charts/discus:0.7.1 \
+cosign verify ghcr.io/ronaldphilipsen/charts/discus:0.9.5 \
   --certificate-identity "$workflow@refs/heads/main" --certificate-oidc-issuer "$issuer"
 ```
-
-The image with the suffix `-pyroscope` uses the same command. A release
-candidate runs in a pull request, so its identity ends in
-`@refs/pull/<number>/merge`. To verify a release candidate, use the number of
-the pull request, for example `@refs/pull/97/merge`.
 
 To read the SBOM or the provenance of an image, use `docker buildx imagetools`:
 

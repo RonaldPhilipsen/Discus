@@ -176,6 +176,9 @@ The [releases page](https://github.com/RonaldPhilipsen/discus/releases) lists th
 
 ## Code contributions
 
+The development of Discus is on [git.rphilipsen.nl](https://git.rphilipsen.nl/ronald245/Discus).
+The repository on GitHub is a copy, so open pull requests on git.rphilipsen.nl.
+
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request. It describes the pull
 request titles, the commands to run first, and the release process.
 
