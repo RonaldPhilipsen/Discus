@@ -1,0 +1,183 @@
+# CI on Forgejo (git.rphilipsen.nl). Forgejo reads this directory and GitHub does not.
+# The jobs that compile use the "heavy" runner: more CPU, memory and disk.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Debug information makes the target directory of the tests more than 30 GiB, and the runner
+  # allows 40 GiB. Without it, a backtrace has no line numbers.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    runs-on: heavy
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: mise run lint
+
+  # The unit tests and every integration test under crates/*/tests, including the multi-node
+  # suites that start real nodes over QUIC on loopback.
+  test:
+    runs-on: heavy
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: mise run test
+        env:
+          NEXTEST_PROFILE: ci
+
+  # The RustSec advisories, the licenses, and the crate sources, as deny.toml sets them.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - run: mise run deny
+
+  build-matrix:
+    runs-on: heavy
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: mise run build-matrix
+
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+      - run: helm lint charts/discus --strict --set cluster.tls.secretName=discus-tls --set authPolicy=none
+      - run: helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+      - run: >-
+          (helm template discus charts/discus --set cluster.tls.secretName=discus-tls 2>&1 || true)
+          | grep -q 'authPolicy is required'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls
+          --set authPolicy=mtls
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls
+          --set clientTls.verifyClients=true,clientTls.clientAuth=required
+          --set clientTls.clientCaSecretName=discus-client-ca
+          --set 'authPolicy=all:mtls\,oauth2' --set authConfig.secretName=discus-auth
+      - run: >-
+          helm template discus charts/discus --namespace cache --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set cluster.san.enabled=true
+          | grep -q -- '--cluster-san=spiffe://cluster.local/ns/cache/sa/discus$'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set clientTls.verifyClients=true --set cluster.san.enabled=true
+          | grep -q -- '--tls-client-ca=/client-tls/ca.crt'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set clientTls.verifyClients=true
+          2>&1 | grep -q 'lets a client certificate join the cluster'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set clientTls.verifyClients=true --set clientTls.secretName=discus-tls
+          2>&1 | grep -q 'lets a client certificate join the cluster'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set clientTls.verifyClients=true --set clientTls.clientCaSecretName=discus-client-ca
+          | grep -q -- '--cluster-san=$'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls
+          --set aclFile.secretName=discus-acl
+          | grep -q -- '--acl-file=/acl/users.acl'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          | grep -q 'acl'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls
+          --set aclFile.secretName=discus-acl | grep -q -- '--auth-policy'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls
+          --set aclFile.secretName=discus-acl --set aclFile.key=../users.acl
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set settings.budget.holdMs=1500 | grep -A30 'discus.toml' | grep -q 'hold-ms = 1500'
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set settings.clients.max=500 --set settings.auth.timeoutSecs=5
+          | grep -A30 'discus.toml' | grep -A1 '\[clients\]' | grep -q 'max = 500'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set settings.budget.holdMs=fast
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set settings.budget.holMs=5
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set settings.extra.misc.n=null
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --skip-schema-validation --set settings.extra.misc.n=null
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set databases=3 --set settings.budget.holdMs=1500
+          | grep -A3 'discus.toml' | grep -q '^ *databases = 3'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set databases=3 | grep -q -- '--databases'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set databases=0
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set probes.startup.failureThreshold=400
+          | grep -A6 'startupProbe:' | grep -q 'failureThreshold: 400'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set probes.startup.exec=x
+      - run: >-
+          [ "$(helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set admin.tls.enabled=true | grep -c 'scheme: HTTPS')" = 3 ]
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set admin.tls.enabled=true --set admin.tls.secretName=discus-admin
+          | grep -q -- '--admin-tls-cert=/admin-tls/tls.crt'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          | grep -q -e '--admin-tls' -e 'scheme: HTTPS'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set admin.tls.secretName=discus-admin
+      - run: >-
+          helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          | grep -A3 'topologySpreadConstraints:' | grep -q 'topologyKey: kubernetes.io/hostname'
+      - run: >-
+          ! helm template discus charts/discus --set cluster.tls.secretName=discus-tls --set authPolicy=none
+          --set-json 'topologySpreadConstraints=[]' | grep -q 'topologySpreadConstraints'
+
+  # redis-cli against a fresh node, for every supported and unsupported command.
+  compat:
+    runs-on: heavy
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: mise run compat

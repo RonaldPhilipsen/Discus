@@ -239,7 +239,8 @@ mod otel {
         let _serial = serial();
         let h = TraceHarness::new(0.0);
         let m = h.telemetry.metrics();
-        let node = Arc::new(node(args(&[])));
+        // Without the flag, the limit follows the memory limit of the container that runs the test.
+        let node = Arc::new(node(args(&["--max-memory", "1073741824"])));
         discus::telemetry::observe_store_on(&m, &node);
         let mut conn = ConnState::new(1, ConnAuth::default());
         for c in [&["SET", "k", "v"][..], &["GET", "k"], &["GET", "absent"]] {

@@ -1,0 +1,241 @@
+# Releases on Forgejo (git.rphilipsen.nl). The images and the chart go to ghcr.io. The release is
+# created on Forgejo and then copied to GitHub. The push mirror of the repository (a setting in
+# Forgejo) copies main and the tags. It does not copy releases, so this workflow does that.
+#
+# Repository secrets:
+#   GHCR_TOKEN          GitHub token (classic) with write:packages
+#   GH_RELEASE_TOKEN    GitHub token (fine-grained) for Discus: contents, read and write
+#   COSIGN_PRIVATE_KEY  the private key that signs the images and the chart
+#   COSIGN_PASSWORD     the password of that key
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  # A pull request with the label `release-candidate` publishes a release candidate.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+# Opening a pull request with a label starts two runs. Only the last one publishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/ronaldphilipsen/discus
+  REGISTRY_USER: ronaldphilipsen
+
+jobs:
+  version:
+    name: Calculate version
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.semversie.outputs.release }}
+      prerelease: ${{ steps.semversie.outputs.prerelease }}
+      tag: ${{ steps.semversie.outputs.tag }}
+      version: ${{ steps.semversie.outputs.version }}
+      release-notes: ${{ steps.semversie.outputs.release-notes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      # On main, semVersie does not find the pull request on Forgejo. It then reads the titles of
+      # the commits since the last tag. A squash merge keeps the title of the pull request.
+      - name: Calculate version
+        id: semversie
+        uses: RonaldPhilipsen/semVersie@d9fb879058f41166c1b18f7974eaed5620dd596b # v2.3.6
+
+  build:
+    name: Build image
+    needs: version
+    # A release candidate builds the same images in the job `image`.
+    if: github.event_name == 'pull_request' && needs.version.outputs.release != 'true'
+    runs-on: docker
+    strategy:
+      matrix:
+        include:
+          - name: release
+            features: ""
+          # The same build with the Pyroscope profiler, for benchmarks.
+          - name: pyroscope
+            features: pyroscope
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: false
+          build-args: |
+            FEATURES=${{ matrix.features }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+
+  # A release candidate publishes only a head commit that passed CI. The branch protection covers
+  # the merge into main, so a push to main has passed CI already.
+  ci:
+    name: Wait for CI
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Wait for the CI jobs of the head commit
+        if: github.event_name == 'pull_request'
+        env:
+          TOKEN: ${{ github.token }}
+          STATUS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/status
+          JOBS: lint test deny build-matrix helm compat
+        run: |
+          while true; do
+            statuses=$(curl -fsS --retry 5 -H "Authorization: token $TOKEN" "$STATUS_URL")
+            waiting=
+            for job in $JOBS; do
+              state=$(jq -r --arg c "CI / $job (pull_request)" \
+                '[.statuses[]? | select(.context == $c) | .status][0] // "missing"' <<<"$statuses")
+              case "$state" in
+                success) ;;
+                missing | pending) waiting="$waiting $job" ;;
+                *) echo "CI job $job: $state"; exit 1 ;;
+              esac
+            done
+            [ -n "$waiting" ] || { echo "CI passed"; exit 0; }
+            echo "Waiting for:$waiting"
+            sleep 30
+          done
+
+  image:
+    name: Build and push image
+    needs: [version, ci]
+    if: needs.version.outputs.release == 'true'
+    runs-on: docker
+    strategy:
+      matrix:
+        include:
+          - name: release
+            features: ""
+            suffix: ""
+          - name: pyroscope
+            features: pyroscope
+            suffix: -pyroscope
+    steps:
+      # A release candidate is the head of the pull request, not the merge commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # The commit time, so a rebuild of the same commit gets the same label.
+      - name: Read the commit time
+        id: created
+        run: echo "created=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ env.REGISTRY_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}${{ matrix.suffix }}
+          build-args: |
+            FEATURES=${{ matrix.features }}
+            VERSION=${{ needs.version.outputs.version }}
+            REVISION=${{ github.event.pull_request.head.sha || github.sha }}
+            CREATED=${{ steps.created.outputs.created }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+      # Sign the digest that this job pushed, not the tag, so a later push to the tag is not signed.
+      - name: Sign image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+
+  chart:
+    name: Package and push Helm chart
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      # Helm and cosign each keep their own registry login.
+      - name: Log in to the registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          echo "$GHCR_TOKEN" | cosign login ghcr.io --username "$REGISTRY_USER" --password-stdin
+      # The versions in Chart.yaml are placeholders. The released image tag is the source of truth.
+      - name: Package chart
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: helm package charts/discus --version "$VERSION" --app-version "$VERSION"
+      - name: Push chart
+        id: push
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          out=$(helm push "discus-$VERSION.tgz" oci://ghcr.io/ronaldphilipsen/charts 2>&1)
+          echo "$out"
+          digest=$(sed -n 's/^Digest: //p' <<<"$out")
+          [ -n "$digest" ]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign chart
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "ghcr.io/ronaldphilipsen/charts/discus@$DIGEST"
+
+  release:
+    name: Create release
+    needs: [version, image, chart]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      NOTES: ${{ needs.version.outputs.release-notes }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      # A release candidate tags the head of its pull request. semVersie counts these tags for the
+      # next rc number, and skips them when it looks for the last release.
+      - name: Create the release on Forgejo
+        env:
+          TOKEN: ${{ github.token }}
+          RELEASES_URL: ${{ github.api_url }}/repos/${{ github.repository }}/releases
+        run: |
+          jq -n '{tag_name: env.TAG, name: env.TAG, body: env.NOTES, target_commitish: env.TARGET,
+            prerelease: (env.PRERELEASE == "true")}' |
+            curl -fsS -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+              --data @- "$RELEASES_URL" | jq -r .html_url
+      - name: Copy the release to GitHub
+        env:
+          GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          GITHUB_REPO_URL: https://api.github.com/repos/RonaldPhilipsen/Discus
+        run: |
+          # Without the tag, GitHub would create it on the wrong commit.
+          for _ in $(seq 60); do
+            sha=$(curl -sS -H "Authorization: Bearer $GH_RELEASE_TOKEN" "$GITHUB_REPO_URL/commits/$TAG" |
+              jq -r '.sha // empty')
+            [ "$sha" != "$TARGET" ] || break
+            echo "Waiting for the push mirror to copy $TAG"
+            sleep 10
+          done
+          [ "$sha" = "$TARGET" ] || { echo "$TAG on GitHub is '$sha', expected $TARGET"; exit 1; }
+          jq -n '{tag_name: env.TAG, name: env.TAG, body: env.NOTES, prerelease: (env.PRERELEASE == "true")}' |
+            curl -fsS -H "Authorization: Bearer $GH_RELEASE_TOKEN" -H 'Accept: application/vnd.github+json' \
+              --data @- "$GITHUB_REPO_URL/releases" | jq -r .html_url
