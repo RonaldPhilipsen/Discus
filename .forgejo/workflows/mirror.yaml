@@ -1,0 +1,27 @@
+# Copies main to GitHub. Forgejo is the main repository, so nobody pushes to main on GitHub.
+name: Mirror
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  github:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # No force: if GitHub has commits that Forgejo does not have, this job fails.
+      - name: Push main to GitHub
+        env:
+          GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+        run: |
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_MIRROR_TOKEN"; }; f' \
+            push https://github.com/RonaldPhilipsen/Discus.git HEAD:refs/heads/main
