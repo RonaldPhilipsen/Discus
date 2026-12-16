@@ -1,9 +1,10 @@
 # Releases on Forgejo (git.rphilipsen.nl). The images and the chart go to ghcr.io. The release is
-# created on Forgejo and then copied to GitHub.
+# created on Forgejo and then copied to GitHub. The push mirror of the repository (a setting in
+# Forgejo) copies main and the tags. It does not copy releases, so this workflow does that.
 #
 # Repository secrets:
 #   GHCR_TOKEN          GitHub token (classic) with write:packages
-#   GH_MIRROR_TOKEN     GitHub token (fine-grained) for Discus: contents and workflows, read and write
+#   GH_RELEASE_TOKEN    GitHub token (fine-grained) for Discus: contents, read and write
 #   COSIGN_PRIVATE_KEY  the private key that signs the images and the chart
 #   COSIGN_PASSWORD     the password of that key
 name: Release
@@ -210,11 +211,6 @@ jobs:
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
       TARGET: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
       # A release candidate tags the head of its pull request. semVersie counts these tags for the
       # next rc number, and skips them when it looks for the last release.
       - name: Create the release on Forgejo
@@ -228,10 +224,18 @@ jobs:
               --data @- "$RELEASES_URL" | jq -r .html_url
       - name: Copy the release to GitHub
         env:
-          GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+          GH_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          GITHUB_REPO_URL: https://api.github.com/repos/RonaldPhilipsen/Discus
         run: |
-          git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_MIRROR_TOKEN"; }; f' \
-            push https://github.com/RonaldPhilipsen/Discus.git "$TARGET:refs/tags/$TAG"
+          # Without the tag, GitHub would create it on the wrong commit.
+          for _ in $(seq 60); do
+            sha=$(curl -sS -H "Authorization: Bearer $GH_RELEASE_TOKEN" "$GITHUB_REPO_URL/commits/$TAG" |
+              jq -r '.sha // empty')
+            [ "$sha" != "$TARGET" ] || break
+            echo "Waiting for the push mirror to copy $TAG"
+            sleep 10
+          done
+          [ "$sha" = "$TARGET" ] || { echo "$TAG on GitHub is '$sha', expected $TARGET"; exit 1; }
           jq -n '{tag_name: env.TAG, name: env.TAG, body: env.NOTES, prerelease: (env.PRERELEASE == "true")}' |
-            curl -fsS -H "Authorization: Bearer $GH_MIRROR_TOKEN" -H 'Accept: application/vnd.github+json' \
-              --data @- https://api.github.com/repos/RonaldPhilipsen/Discus/releases | jq -r .html_url
+            curl -fsS -H "Authorization: Bearer $GH_RELEASE_TOKEN" -H 'Accept: application/vnd.github+json' \
+              --data @- "$GITHUB_REPO_URL/releases" | jq -r .html_url
