@@ -143,7 +143,8 @@ jobs:
           context: .
           push: true
           sbom: true
-          provenance: mode=max
+          # mode=max records the build args. None of them is a secret.
+          provenance: mode=max,version=v1
           tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}${{ matrix.suffix }}
           build-args: |
             FEATURES=${{ matrix.features }}
@@ -159,6 +160,34 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+      # Sign the provenance and the SBOM that BuildKit attached, so a user can check them with the
+      # Discus key and in Rekor. The build has one platform, so the digest is an index with one
+      # image. The jq also reads the per-platform map, in case a second platform is added.
+      - name: Attest provenance and SBOM
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2016 # $k is a jq variable.
+          pick='if has("SLSA") or has("SPDX") then . else .["linux/amd64"] end | .[$k]'
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .Provenance }}' |
+            jq -e --arg k SLSA "$pick" > provenance.json
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e --arg k SPDX "$pick" > sbom.json
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type slsaprovenance1 \
+            --predicate provenance.json "$IMAGE@$DIGEST"
+          cosign attest --yes --key env://COSIGN_PRIVATE_KEY --type spdxjson \
+            --predicate sbom.json "$IMAGE@$DIGEST"
+      # Fail the release if the signature or the attestations do not verify, also against Rekor.
+      - name: Verify signature and attestations
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify --key cosign.pub "$IMAGE@$DIGEST" > /dev/null
+          cosign verify-attestation --key cosign.pub --type slsaprovenance1 "$IMAGE@$DIGEST" > /dev/null
+          cosign verify-attestation --key cosign.pub --type spdxjson "$IMAGE@$DIGEST" > /dev/null
 
   chart:
     name: Package and push Helm chart

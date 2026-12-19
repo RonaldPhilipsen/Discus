@@ -162,6 +162,15 @@ Each release publishes a container image and a Helm chart:
 
 The [releases page](https://github.com/RonaldPhilipsen/discus/releases) lists the versions.
 
+The images and the chart are signed with the key in [cosign.pub](cosign.pub), and the signatures
+are in the public Sigstore log (Rekor). Each image also has a signed SLSA provenance and SPDX SBOM:
+
+```sh
+cosign verify --key cosign.pub ghcr.io/ronaldphilipsen/discus:<version>
+cosign verify-attestation --key cosign.pub --type slsaprovenance1 ghcr.io/ronaldphilipsen/discus:<version>
+cosign verify --key cosign.pub ghcr.io/ronaldphilipsen/charts/discus:<version>
+```
+
 ## Documentation
 
 - [Command compatibility](docs/compatibility.md): the supported commands and the differences from
