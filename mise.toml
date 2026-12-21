@@ -1,7 +1,7 @@
 [tools]
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.151"
-prek = "0.6.1"
+prek = "0.6.2"
 flatc = "v26.12.11"
 "conda:redis-server" = "latest"
 rumdl = "0.4.2"
