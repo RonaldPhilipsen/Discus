@@ -39,7 +39,7 @@ pub enum EpochError {
 
 /// The owners of a key in one epoch, primary first, from [`Epoch::owners`]. Up to four
 /// owners are kept inline, so a lookup neither allocates nor touches a reference count.
-pub type Owners = SmallVec<[NodeId; 4]>;
+pub type Owners = SmallVec<NodeId, 4>;
 
 /// One epoch: its identity, its cluster, and its member list sorted by node ID.
 #[derive(Debug)]
@@ -160,7 +160,7 @@ impl Epoch {
     /// directly.
     pub fn range_owners(&self, range: u16, rf: usize) -> Owners {
         match self.table_owners(range, rf) {
-            Some(ids) => Owners::from_slice(ids),
+            Some(ids) => Owners::from(ids),
             None => hrw::owners(&range.to_be_bytes(), &self.members, rf).into(),
         }
     }

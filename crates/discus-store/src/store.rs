@@ -181,7 +181,7 @@ pub struct Keyspace {
 pub(crate) struct ShardInner {
     /// Sorted by database. Most shards hold one database, so a lookup is one compare. The first
     /// database stays inline, so its map is found without a load through a heap pointer.
-    pub(crate) dbs: SmallVec<[(u32, DbShard); 1]>,
+    pub(crate) dbs: SmallVec<(u32, DbShard), 1>,
     /// Where the next TTL sweep continues: a database and a bucket index of its map.
     pub(crate) sweep: SweepCursor,
 }

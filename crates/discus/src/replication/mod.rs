@@ -90,7 +90,7 @@ impl Settings {
 #[derive(Default)]
 struct Watched {
     waiters: u32,
-    stored: SmallVec<[(NodeId, Version); 2]>,
+    stored: SmallVec<(NodeId, Version), 2>,
 }
 
 /// The keys of one waiting write in the table of watched keys. The drop removes them.
