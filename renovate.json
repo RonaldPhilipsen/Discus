@@ -32,6 +32,22 @@
         "tikv-jemalloc*"
       ],
       "groupName": "tikv-jemalloc"
+    },
+    {
+      "description": [
+        "Do not report these crates as abandoned: they are stable and release rarely. `cargo deny` still reports advisories for them"
+      ],
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "crc",
+        "foldhash",
+        "governor",
+        "hex",
+        "rustc_apfloat"
+      ],
+      "abandonmentThreshold": null
     }
   ]
 }
