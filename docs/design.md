@@ -584,10 +584,10 @@ sequenceDiagram
 - `MGET` groups keys by owner, fans out, and merges the replies in order. The keys of one slot
   always share a target. If a part gets no answer, its keys go to their next owner, as for a
   single-key read.
-- `MSET` and multi-key `DEL` fan out and are not atomic. If a part gets no answer, the command
-  returns `-TRYAGAIN` and the other parts stay applied. A retry of the whole command is safe. If
-  the node cannot know whether a part applied, the reply says so. If a part returns an error, such
-  as `-OOM`, the command returns that error.
+- `MSET` and multi-key `DEL` fan out and are not atomic. `UNLINK` does the same as `DEL` in every
+  case. If a part gets no answer, the command returns `-TRYAGAIN` and the other parts stay applied.
+  A retry of the whole command is safe. If the node cannot know whether a part applied, the reply
+  says so. If a part returns an error, such as `-OOM`, the command returns that error.
 - `SCAN` and `RANDOMKEY` are local to the entry node. `DBSIZE` is a fan-out estimate. `FLUSHDB` and
   `FLUSHALL` broadcast best-effort.
 - On a redirect connection, a command with all keys in one slot acts like a single-key command. A
@@ -616,10 +616,10 @@ sequenceDiagram
   commands count against the pipeline limit and keep same-key order.
 - A command that was never transmitted is always safe to send again. If a transmitted command gets
   no reply, the entry node sends it again only for these idempotent commands: `SET` without `NX` or
-  `XX`, `DEL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST`, `MSET`, `HSET`, `HDEL`,
-  `SADD`, `SREM`, `ZADD` without `INCR`, and `ZREM`. Every other command, for example `INCR`,
-  `APPEND`, `GETDEL`, `SPOP`, `SET NX`, the take inside `RENAME`, or the put inside `COPY` without
-  `REPLACE`, returns `-TRYAGAIN` once its delivery is in doubt.
+  `XX`, `DEL`, `UNLINK`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST`, `MSET`, `HSET`,
+  `HDEL`, `SADD`, `SREM`, `ZADD` without `INCR`, and `ZREM`. Every other command, for example
+  `INCR`, `APPEND`, `GETDEL`, `SPOP`, `SET NX`, the take inside `RENAME`, or the put inside `COPY`
+  without `REPLACE`, returns `-TRYAGAIN` once its delivery is in doubt.
 
 The diagram shows a held write during a failover.
 
@@ -1106,8 +1106,9 @@ Supported commands:
   `READONLY`, `READWRITE`, and `ASKING`.
 - Cluster: the `CLUSTER` subcommands in §12.2.
 - Strings: `GET`, `SET` (`EX`, `PX`, `EXAT`, `PXAT`, `NX`, `XX`, `KEEPTTL`, `GET`), `GETDEL`,
-  `GETEX`, `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `PERSIST`,
-  `TYPE`, `MGET`, `MSET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `APPEND`, and `STRLEN`.
+  `GETEX`, `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`,
+  `PERSIST`, `TYPE`, `MGET`, `MSET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`, `APPEND`,
+  and `STRLEN`.
 - Hashes: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`,
   `HKEYS`, and `HVALS`.
 - Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, and `SRANDMEMBER`.
@@ -1694,10 +1695,10 @@ has this behavior:
 
 - Every read goes to the primary, so pooled connections see the same value.
 - The key does not enter a write set.
-- `DEL`, `GETDEL`, and the take in `RENAME` wait for one secondary to acknowledge the tombstone. If
-  none acknowledges within `--replication-timeout-ms`, the command returns success, the hint path
-  continues the delivery, and `discus_primary_read_delete_unacked_total` counts it. A key with no
-  secondary does not wait.
+- `DEL`, `UNLINK`, `GETDEL`, and the take in `RENAME` wait for one secondary to acknowledge the
+  tombstone. If none acknowledges within `--replication-timeout-ms`, the command returns success,
+  the hint path continues the delivery, and `discus_primary_read_delete_unacked_total` counts it. A
+  key with no secondary does not wait.
 - A key that also matches `--counter-prefix` is a counter key, and only the counter rules apply.
 
 After a failover, a new primary can lack a recent write. A delete that a secondary acknowledged

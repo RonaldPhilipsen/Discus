@@ -134,6 +134,8 @@ cli SET "$p:rn1" 1 >/dev/null
 ok RENAME '^OK$' RENAME "$p:rn1" "$p:rn2"
 ok GETDEL '^1$' GETDEL "$p:a"
 ok DEL '^1$' DEL "$p:b"
+cli SET "$p:ul" 1 >/dev/null
+ok UNLINK '^1$' UNLINK "$p:ul" "$p:ulmissing"
 cli DEL "$p:rn2" >/dev/null
 ok "RENAME missing source" 'no such key' RENAME "$p:rnmissing" "$p:rnx"
 cli SET "$p:rnself" 1 >/dev/null
@@ -207,6 +209,8 @@ absent "SCAN skips counters" "$c" SCAN 0 MATCH "$c:*" COUNT 1000
 ok "HSET counter" 'only string and expiry' HSET "$c:h" f v
 ok "MGET mixed" 'cannot be mixed' MGET "$c:n" "$p:s"
 ok "DEL counter" '^2$' DEL "$c:n" "$c:w"
+cli SET "$c:u" 1 >/dev/null
+ok "UNLINK counter" '^1$' UNLINK "$c:u" "$c:missing"
 
 # Databases
 d="$p:db"

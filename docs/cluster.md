@@ -976,8 +976,8 @@ A command that never left the entry node is always sent again. A command that wa
 reply can have run already. The entry node sends such a command again for these commands only,
 because they are safe to apply twice:
 
-`SET` without `NX` or `XX`, `DEL`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `PERSIST`,
-`MSET`, `HSET`, `HDEL`, `SADD`, `SREM`, `ZADD` without `INCR`, and `ZREM`.
+`SET` without `NX` or `XX`, `DEL`, `UNLINK`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`,
+`PERSIST`, `MSET`, `HSET`, `HDEL`, `SADD`, `SREM`, `ZADD` without `INCR`, and `ZREM`.
 
 Every other command returns `-TRYAGAIN` at once, because it can have run already.
 
@@ -1202,8 +1202,9 @@ fit its bounds.
 Counter state is never evicted. It has its own share, `--counter-memory-percent` (default 5). Each
 counter key costs its key, its value, and 64 bytes on every node that holds the group. When the
 counter bytes of the leader reach the share, a write that can grow the state returns
-`-OOM command not allowed when the counter reserve is full`. `DEL`, `GETDEL`, `PERSIST`, the expiry
-commands, and `FLUSHALL` still work. An expired counter key uses the share until it is removed.
+`-OOM command not allowed when the counter reserve is full`. `DEL`, `UNLINK`, `GETDEL`, `PERSIST`,
+the expiry commands, and `FLUSHALL` still work. An expired counter key uses the share until it is
+removed.
 Every 10 s, the leader of each group with expired keys removes them from every replica.
 
 In Raft mode the log entries of a replica count in the share too. Each replica may keep log
@@ -1282,7 +1283,7 @@ the count, clear the databases above 0 with `FLUSHDB`.
 | --- | --- |
 | `MGET` | Groups the keys by owner, asks each owner once, and returns the values in the order of the request. |
 | `EXISTS` | Groups the keys by owner and adds the counts. |
-| `MSET`, `DEL` | Group the keys by owner. This is not atomic. If one part fails, the command returns `-TRYAGAIN` and the other parts stay applied. A retry of the whole command is safe. |
+| `MSET`, `DEL`, `UNLINK` | Group the keys by owner. This is not atomic. If one part fails, the command returns `-TRYAGAIN` and the other parts stay applied. A retry of the whole command is safe. |
 | `SCAN`, `RANDOMKEY` | Look at the keys of the selected database on the node that the client is connected to only. Counter keys are not listed. |
 | `DBSIZE` | Adds the key counts of the selected database on every member that answers and divides the sum by the replication factor. The result is an estimate. Counter keys do not count. |
 | `FLUSHDB`, `FLUSHALL` | `FLUSHDB` clears the selected database and `FLUSHALL` clears every database, on every member that answers. Each member also drops its replication queues, its hints, and its handoffs. A write that is on its way during the flush can survive it. Then each counter group clears its counters. If a group has no leader or no quorum, the reply is `-TRYAGAIN FLUSHALL cleared the cache and <n> of <G> counter groups`. A node can lack the database count of a member, for example just after it starts. Then `FLUSHDB` gets this reply with 0 groups, and the counters stay. A retry is safe. |

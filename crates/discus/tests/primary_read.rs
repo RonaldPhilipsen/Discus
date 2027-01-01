@@ -186,6 +186,23 @@ async fn a_delete_of_a_listed_key_reaches_a_secondary_before_the_reply() {
 }
 
 #[tokio::test]
+async fn an_unlink_of_a_listed_key_reaches_a_secondary_before_the_reply() {
+    let c = start_cluster(4, WAITING).await;
+    let k = c.key_on(0, "sess");
+    settled(&c, &k).await;
+    let replicas = secondaries(&c, &k);
+    stall(&replicas, SLOW_MS);
+    let mut conn = outsider(&c, &k).redis().await;
+    let unlinked: i64 = redis::cmd("UNLINK")
+        .arg(&k)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(unlinked, 1);
+    assert!(any_tombstone(&replicas, &k));
+}
+
+#[tokio::test]
 async fn a_delete_fails_open_when_no_secondary_answers() {
     // The forward timeout is shorter than the wait, so the delete only succeeds if the forward
     // allows for the wait. The margin between them absorbs a slow machine.
@@ -320,7 +337,11 @@ async fn a_former_primary_waits_for_a_secondary_on_a_spent_delete() {
     former.node.adopt_epoch(only_former).unwrap();
     former.node.adopt_epoch(without_former).unwrap();
 
-    for (command, key) in [("DEL", "sess:del"), ("GETDEL", "sess:getdel")] {
+    for (command, key) in [
+        ("DEL", "sess:del"),
+        ("UNLINK", "sess:unlink"),
+        ("GETDEL", "sess:getdel"),
+    ] {
         assert_eq!(
             run_spent(former, &["SET", key, "v0"]).await,
             Value::ok(),

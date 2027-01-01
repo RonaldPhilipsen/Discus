@@ -42,8 +42,8 @@ pub fn idempotent(cmd: &Command) -> bool {
             .map(upper)
             .take_while(|a| matches!(a.as_str(), "NX" | "XX" | "GT" | "LT" | "CH" | "INCR"))
             .any(|a| a == "INCR"),
-        "DEL" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "MSET" | "HSET"
-        | "HDEL" | "SADD" | "SREM" | "ZREM" => true,
+        "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "MSET"
+        | "HSET" | "HDEL" | "SADD" | "SREM" | "ZREM" => true,
         // A resend of a put with `NX` that applied finds the key and reports no copy.
         "DISCUS.PUT" => !cmd.iter().skip(3).any(|a| a.eq_ignore_ascii_case(b"NX")),
         _ => false,

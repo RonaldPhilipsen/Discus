@@ -405,6 +405,7 @@ mod tests {
         assert_eq!(cats(b"INCR"), ["write", "string", "fast"]);
         assert_eq!(cats(b"MSET"), ["write", "string", "slow"]);
         assert_eq!(cats(b"DEL"), ["keyspace", "write", "slow"]);
+        assert_eq!(cats(b"UNLINK"), ["keyspace", "write", "fast"]);
         assert_eq!(cats(b"EXPIRE"), ["keyspace", "write", "fast"]);
         assert_eq!(cats(b"DBSIZE"), ["keyspace", "read", "fast"]);
         assert_eq!(cats(b"SCAN"), ["keyspace", "read", "slow"]);

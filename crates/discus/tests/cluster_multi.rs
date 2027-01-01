@@ -44,6 +44,32 @@ async fn mget_merges_in_request_order() {
 }
 
 #[tokio::test]
+async fn unlink_fans_out_like_del() {
+    let c = start_cluster(3, &[]).await;
+    let mut a = c.nodes[0].redis().await;
+    let pairs: Vec<(String, String)> = (0..30)
+        .map(|i| (format!("ul:{i}"), format!("{i}")))
+        .collect();
+    let _: () = a.mset(&pairs).await.unwrap();
+    let primaries: std::collections::HashSet<_> = pairs
+        .iter()
+        .map(|(k, _)| c.nodes[0].primary(k.as_bytes()))
+        .collect();
+    assert!(primaries.len() > 1);
+    let mut unlink = redis::cmd("UNLINK");
+    for (k, _) in &pairs {
+        unlink.arg(k.as_str());
+    }
+    unlink.arg("ul:missing");
+    let removed: i64 = unlink.query_async(&mut a).await.unwrap();
+    assert_eq!(removed, 30);
+    assert!(c
+        .nodes
+        .iter()
+        .all(|n| pairs.iter().all(|(k, _)| !n.holds(k.as_bytes()))));
+}
+
+#[tokio::test]
 async fn mset_and_del_fan_out() {
     let c = start_cluster(3, &[]).await;
     let mut a = c.nodes[0].redis().await;

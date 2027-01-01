@@ -95,6 +95,35 @@ async fn scan_rejects_a_bad_cursor_and_skips_expired_keys() {
 }
 
 #[tokio::test]
+async fn unlink_deletes_like_del() {
+    let mut c = common::connect(&[]).await;
+    let _: () = c.set("s", "v").await.unwrap();
+    let _: i64 = c.rpush("l", "v").await.unwrap();
+    let n: i64 = redis::cmd("UNLINK")
+        .arg(&["s", "missing", "l", "s"])
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    let n: i64 = c.exists(&["s", "l"]).await.unwrap();
+    assert_eq!(n, 0);
+    let n: i64 = redis::cmd("UNLINK")
+        .arg("s")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let err = redis::cmd("UNLINK")
+        .query_async::<i64>(&mut c)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("wrong number of arguments"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn del_then_exists_type_dbsize_ignore_the_tombstone() {
     let mut c = common::connect(&[]).await;
     let _: () = c.set("gone", "v").await.unwrap();

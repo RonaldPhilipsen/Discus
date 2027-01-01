@@ -336,7 +336,7 @@ pub fn local(node: &Node, spec: &CommandSpec, db: u32, cmd: &Command) -> Reply {
 /// keys of a command that deletes them. A deleted session must stay deleted when the primary
 /// fails.
 fn acked_delete_keys(node: &Node, spec: &CommandSpec, db: u32, cmd: &Command) -> Vec<DbKey> {
-    if !matches!(spec.name, "DEL" | "GETDEL" | "DISCUS.TAKE") {
+    if !matches!(spec.name, "DEL" | "UNLINK" | "GETDEL" | "DISCUS.TAKE") {
         return Vec::new();
     }
     cmd[1..]

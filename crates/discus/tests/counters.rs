@@ -71,6 +71,7 @@ async fn a_mixed_multi_key_command_is_refused() {
     for args in [
         &["MGET", "cnt:a", "plain"][..],
         &["DEL", "plain", "cnt:a"][..],
+        &["UNLINK", "plain", "cnt:a"][..],
         &["MSET", "cnt:a", "1", "plain", "2"][..],
     ] {
         let err = query(&mut c, args).await.unwrap_err();
@@ -101,6 +102,24 @@ async fn mget_across_groups_merges_in_order() {
         del.arg(k);
     }
     let removed: i64 = del.query_async(&mut c).await.unwrap();
+    assert_eq!(removed, 12);
+    let exists: i64 = c.exists(&keys).await.unwrap();
+    assert_eq!(exists, 0);
+}
+
+#[tokio::test]
+async fn unlink_deletes_counter_keys_like_del() {
+    let mut c = common::connect(&["--counter-groups", "8"]).await;
+    let keys: Vec<String> = (0..12).map(|i| format!("cnt:u{i}")).collect();
+    for k in &keys {
+        let _: i64 = c.incr(k, 1).await.unwrap();
+    }
+    let mut unlink = redis::cmd("UNLINK");
+    for k in &keys {
+        unlink.arg(k);
+    }
+    unlink.arg("cnt:missing");
+    let removed: i64 = unlink.query_async(&mut c).await.unwrap();
     assert_eq!(removed, 12);
     let exists: i64 = c.exists(&keys).await.unwrap();
     assert_eq!(exists, 0);

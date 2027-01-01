@@ -45,6 +45,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec::write("DEL", -2, del)
         .with_route(Route::MultiWrite { pairs: false })
         .with_categories(Categories::KEYSPACE),
+    // Valkey frees the value of UNLINK in the background. A delete here only writes a tombstone,
+    // so UNLINK runs the handler of DEL.
+    CommandSpec::write("UNLINK", -2, del)
+        .with_fast()
+        .with_route(Route::MultiWrite { pairs: false })
+        .with_categories(Categories::KEYSPACE),
     CommandSpec::read("EXISTS", -2, exists)
         .with_fast()
         .with_route(Route::MultiRead { sum: true })

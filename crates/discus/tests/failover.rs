@@ -52,6 +52,8 @@ fn the_idempotent_list_is_exact() {
         "SET k v EX 10",
         "SET k v KEEPTTL",
         "DEL a b",
+        "UNLINK a b",
+        "unlink a",
         "EXPIRE k 1",
         "PEXPIRE k 1",
         "EXPIREAT k 1",

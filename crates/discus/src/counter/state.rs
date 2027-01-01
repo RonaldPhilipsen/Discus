@@ -123,7 +123,7 @@ impl Kind {
             b"INCRBYFLOAT" => Kind::IncrByFloat,
             b"APPEND" => Kind::Append,
             b"STRLEN" => Kind::StrLen,
-            b"DEL" => Kind::Del,
+            b"DEL" | b"UNLINK" => Kind::Del,
             b"EXISTS" => Kind::Exists,
             b"TYPE" => Kind::Type,
             b"EXPIRE" => Kind::Expire,
@@ -738,6 +738,9 @@ mod tests {
         );
         assert_eq!(run(&mut s, 1000, &["EXISTS", "a", "a", "x"]), int(2));
         assert_eq!(run(&mut s, 1000, &["DEL", "a", "b", "x"]), int(2));
+        run(&mut s, 1000, &["MSET", "a", "1", "b", "2"]);
+        assert_eq!(run(&mut s, 1000, &["unlink", "a", "b", "x"]), int(2));
+        assert_eq!(run(&mut s, 1000, &["EXISTS", "a", "b"]), int(0));
     }
 
     #[test]
