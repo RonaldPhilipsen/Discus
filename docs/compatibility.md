@@ -35,10 +35,24 @@ background.
 A list has the same member limit as the other collections, `--max-collection-members`. A push
 that takes a list past the limit returns `-ERR collection too large` and changes nothing.
 
-Lists are safe for cache data, such as recent items or a capped feed. Lists are not safe as
-durable work queues. A write goes to the primary, and the primary copies it to the other owners in
-the background. If the primary stops right after a push, the pushed items can be lost. A pop that
-the primary acknowledged can also come back after a failover.
+Lists are safe for cache data, such as recent items or a capped feed. A list in Discus is not a
+durable work queue: Discus has no persistence, so a restart of every node loses every list.
+
+A write goes to the primary, and the primary copies it to the other owners. The crash of one node
+has these effects on a list:
+
+- With `--write-acks 0`, the primary copies in the background. If the primary stops right after
+  a push, the pushed items can be lost. A pop that the primary acknowledged can come back. Only
+  the newest writes are affected. Items that the other owners already hold stay.
+- With `--write-acks 1` or higher, an acknowledged push or pop is on another owner before the
+  reply. The new primary reads that copy before it changes the list, so the push stays and the
+  popped item does not come back.
+- A push on a new primary can return `-TRYAGAIN` for a moment. The push changed nothing, and the
+  client can send it again.
+
+The same applies to sets, hashes, and sorted sets. [Collections after a
+crash](cluster.md#collections-after-a-crash) gives the exact guarantee and the cases where a loss
+is still possible.
 
 Each write to a list sends the whole list to the other owners. So each push on a long list sends
 all of its items again. The member limit bounds this cost.
@@ -299,6 +313,11 @@ In a cluster, replication adds these deviations:
   value that the client did set.
 - A normal-key `INCR` can lose increments across a failover. Collections replicate as whole
   values, so during a split-brain only the field updates of one side survive.
+- A node that becomes the primary of a key confirms the key with the other owners before it runs
+  a write that builds on the stored value. Such writes are every write but `SET` without `NX`,
+  `XX`, `GET`, or `KEEPTTL`, `DEL`, and `MSET`. If an owner that is alive does not answer, the
+  write returns `-TRYAGAIN` and changes nothing. This happens only for a short time after a node
+  joins or fails.
 - A delete leaves a tombstone for one hour. Tombstones take memory, up to 5% of `--max-memory`.
 - `MSET` and multi-key `DEL` hold their failed parts like single writes. If a part still fails,
   the command returns `-TRYAGAIN` with the other parts applied.

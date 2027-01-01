@@ -283,6 +283,12 @@ replica after a death starts cold.
   multi-key commands and tracked reads use the same fallback. The fallback ends in three cases:
   the handoff completes, the handoff is abandoned after bounded retries, or the previous owners
   leave. After that, a miss is a miss and the key refills lazily.
+- A source sends its last offers before its `done` batch, and it sends the entries that the new
+  owner asks for in reply. The `done` batch carries no offer. After `done`, the new owner no
+  longer falls back to that source, so an offer in the `done` batch would leave its key on no
+  path. This matters when the first old owner of a key is a crashed member that the epoch still
+  lists: no node sends the full entry, and the offers of the other old owners are the only path.
+- A write that builds on the stored value does more than the fallback on a miss (§8.3).
 
 Because of this fallback, a new owner can serve a key before its entry arrives. No slot is ever
 half moved from the view of a client, so Discus never sends `-ASK`.
@@ -855,6 +861,42 @@ directly but never gets `-MOVED`. That setting is for tests.
   Continuous anti-entropy is out of scope.
 - Repair treats tombstones as entries, so repair cannot bring back a deleted key.
 - A replica that was unreachable for longer than the tombstone TTL discards its store on rejoin.
+
+### 8.3 Takeover
+
+A node takes over a key when it becomes the primary of that key in an epoch change. Until the
+change settles, another node can hold a newer copy than the new primary. A collection replicates
+as a whole value and the newest version wins. A push on an older copy, or on a missing key,
+therefore creates a version that replaces the complete copies on the other owners.
+
+- A write that replaces its key whatever the key holds runs at once: `SET` without `NX`, `XX`,
+  `GET`, or `KEEPTTL`, `DEL`, and `MSET`. Every other write builds on the stored value. Before
+  such a write runs on a key that the primary took over, the primary confirms the key.
+- A key needs confirmation in two cases. In the first case, a handoff toward the primary is
+  incomplete. The sources are the old owners of the key that have not sent `done`. In the second
+  case, the epoch change removed the old primary of the key, or made it leave `NORMAL`, and the
+  reconciliation of the new primary has not ended (§8.2). The sources are the other owners, and
+  the old primary while the epoch still lists it. A draining primary holds the newest copy.
+- To confirm a key, the primary sends one `FETCH` to every source at once, with the write forward
+  timeout, and applies each answer that is newer than its own copy. An answer without an entry is
+  an answer: that source does not hold the key.
+- If every source answers, the write runs. If a source does not answer and the failure detector
+  sees it as alive, the primary cannot know the newest copy. The write returns `-TRYAGAIN` and
+  changes nothing. A source that the failure detector sees as suspect or dead does not block the
+  write: no client can reach its copy.
+- The primary remembers the keys that it confirmed, at most 65,536. A new handoff or a new
+  promotion adds sources, so it empties that record. Each write of a hot key therefore does not
+  fetch again.
+- Reads are not confirmed. A read on a new primary can be stale until the handoff or the
+  reconciliation ends.
+
+The confirmation has these limits:
+
+- It ends with the handoff or the reconciliation. If a source gives up on the new owner after its
+  retries, or `--handoff-timeout-ms` passes, a miss is a miss again (§5.2).
+- Nodes adopt an epoch at different moments. For that time, two nodes can each act as the primary
+  of a key. Each confirms the key and then writes its own version, and the older version loses.
+- If the primary and the only other holder of a write fail together, the write is lost.
 
 ## 9. Hinted handoff
 

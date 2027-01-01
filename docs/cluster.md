@@ -964,6 +964,9 @@ After a promotion, the new primary compares a digest of the moved keys with each
 It pulls the entries that are newer there. This covers the writes that the old primary replicated
 to only some of the secondaries.
 
+A write can reach the new primary before that comparison ends. See
+[Collections after a crash](#collections-after-a-crash) for what the new primary does then.
+
 A write to a primary that fails or times out (`--forward-write-timeout-ms`) is held:
 
 1. The transport reports the peer to the failure detector.
@@ -981,6 +984,56 @@ because they are safe to apply twice:
 
 Every other command returns `-TRYAGAIN` at once, because it can have run already.
 
+## Collections after a crash
+
+A list, set, hash, or sorted set replicates as one whole value, and the newest version of a key
+wins. A command such as `RPUSH` reads the stored value, changes it, and stores a new version. If
+the primary runs that command on an older copy, or on a missing key, the new version replaces
+the complete copies on the other owners. The same applies to `INCR`, `APPEND`, and every other
+write that builds on the stored value.
+
+A node that becomes the primary of a key therefore confirms the key before it runs such a write.
+This applies to a secondary that is promoted after a crash, and to a new node that joins.
+
+1. The primary asks the nodes that can hold a newer copy. After a crash, they are the other
+   owners of the key. After a join, they are the old owners that still send their handoff.
+2. The primary applies each answer that is newer than its own copy. Then it runs the command.
+3. If a node does not answer within `--forward-write-timeout-ms`, and the failure detector sees
+   that node as alive, the command returns `-TRYAGAIN the cluster is changing, try again later`.
+   The command changed nothing, so the client can send it again.
+
+The primary confirms each key once for each epoch change. The confirmation ends when the handoff
+toward the primary is complete and its comparison after a promotion ended. `SET` without `NX`,
+`XX`, `GET`, or `KEEPTTL`, `DEL`, and `MSET` replace the value, so they run without confirmation.
+Reads run without confirmation too, so a read on a new primary can be stale for a moment.
+
+After the crash of one node of a cluster with three copies, these guarantees hold for a key:
+
+- A write that every owner stored before the crash is not lost. Later writes build on it. A
+  replacement node that joins before or after the failure detector removes the crashed node does
+  not change this.
+- With `--write-acks 1` or `2`, a write that the primary acknowledged before the crash is on at
+  least one surviving owner. The new primary reads that copy before it changes the key, so the
+  write is not lost. A member that a pop or `SREM` removed does not come back.
+- With `--write-acks 0`, the crash can lose the writes that the crashed primary acknowledged and
+  did not copy yet. Replication takes milliseconds, so these are the newest writes only. A pop
+  among them comes back. A key never loses older members.
+- While a node is down, a write with `--write-acks 2` cannot reach two secondaries. Its wait ends
+  at once, so it is on the primary and not yet on the other survivor. See
+  [Write acknowledgment](#write-acknowledgment).
+
+A loss is still possible in these cases:
+
+- A second owner fails before it copies a write that only it holds.
+- Two nodes act as the primary of one key. This can happen for the time that a new epoch needs to
+  reach every node. Each node writes its own version, and the older version loses its newest
+  members.
+- A handoff ends without all entries. A source gives up on a new owner after four failed batches,
+  and a new owner gives up after `--handoff-timeout-ms`. After that, a missing key reads as
+  missing, and a push starts a new list.
+- A command returns `-TRYAGAIN` after the primary ran it, because the reply was lost. A client
+  that sends `RPUSH` or `INCR` again then applies it twice. See [Failover](#failover).
+
 ## Handoff
 
 A node that gains owner slots receives the entries of those keys. A join, a death, and a drain all
@@ -994,10 +1047,14 @@ start a handoff, so a new owner does not start empty.
   one or two scans.
 - A scan sends at most `--handoff-rate-bytes` per second (default 32 MiB). Entries that change
   after the scan starts replicate as usual.
-- While its handoff is incomplete, a new owner that misses a key asks the old owners that no
-  longer own it. This applies to reads and writes, so an `INCR` of a moved key starts from the old
-  value. The fallback ends in three cases: every old owner finished or gave up, the old owners
-  leave, or `--handoff-timeout-ms` (default 5 minutes) ends. After that, a miss is a miss.
+- While its handoff is incomplete, a new owner that misses a key asks the old owners that have
+  not finished their part. This applies to reads and writes. The fallback ends in three cases:
+  every old owner finished or gave up, the old owners leave, or `--handoff-timeout-ms` (default
+  5 minutes) ends. After that, a miss is a miss.
+- A write that builds on the stored value, such as `INCR` or `RPUSH`, asks those old owners also
+  when the new owner holds a copy. The copy can be older than the copy of the old primary. If an
+  old owner that is alive does not answer, the write returns `-TRYAGAIN`. See
+  [Collections after a crash](#collections-after-a-crash).
 - After a scan reached every new owner, the old owner drops the keys it no longer owns. First it
   offers each key at its version to every current owner. An owner asks for the key if its own
   copy is older, and the old owner sends what the owners ask for. The old owner keeps a key in
@@ -1354,7 +1411,8 @@ TLS without a password.
 ## Limits of this release
 
 - Replication is asynchronous. A node loss can lose the last writes, including deletes, that the
-  primary did not replicate yet.
+  primary did not replicate yet. [Collections after a crash](#collections-after-a-crash) lists
+  the exact guarantee.
 - Multi-key reads (`MGET`, `EXISTS`) do not use read repair or the previous-epoch fallback. A
   missing key reads as a miss.
 - 0-RTT is off. Every new connection takes a full handshake.

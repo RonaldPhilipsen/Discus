@@ -212,7 +212,10 @@ pub async fn scan(
     }
     let range = (from.id(), to.id());
     for (g, t) in targets.iter_mut() {
-        while !t.abandoned && (!t.wanted.is_empty() || t.full()) {
+        // The last offers go out before the `done` batch. The target answers an offer with the
+        // keys that it lacks, and after `done` it no longer falls back to this node. A `done`
+        // batch that carried offers would leave those keys on no path to the target.
+        while !t.abandoned && (!t.wanted.is_empty() || !t.offers.is_empty() || t.full()) {
             flush(node, &replicator, *g, t, None).await;
         }
         if !t.abandoned {

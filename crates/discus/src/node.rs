@@ -118,6 +118,8 @@ pub struct Node {
 pub struct Faults {
     /// Delay inbound `REPLICATE`, `HINT_REPLAY`, and `HANDOFF` by this many milliseconds.
     pub stall_bulk_ms: AtomicU64,
+    /// Delay inbound `DIGEST` by this many milliseconds, so a promotion does not reconcile.
+    pub stall_digest_ms: AtomicU64,
     /// Never answer a forwarded command.
     pub stall_forwards: std::sync::atomic::AtomicBool,
     /// Delay inbound counter messages by this many milliseconds.
@@ -187,6 +189,7 @@ impl Faults {
         }
         match m {
             M::Replicate(_) | M::HintReplay(_) | M::Handoff(_) => ms(&self.stall_bulk_ms),
+            M::Digest { .. } => ms(&self.stall_digest_ms),
             M::Forward(_) if self.stall_forwards.load(Ordering::Relaxed) => {
                 Some(std::time::Duration::MAX)
             }
@@ -427,12 +430,15 @@ impl Node {
     /// The target health of `id` (spec "Target health"): SWIM sees it `Alive`, or the node has no
     /// failure detector, and neither the last forward nor the replication queue to it failed.
     pub fn target_up(&self, id: NodeId) -> bool {
-        let alive = self
-            .membership()
-            .is_none_or(|m| m.liveness(id) == Some(discus_wire::Liveness::Alive));
-        alive
+        self.sees_alive(id)
             && !self.link().is_some_and(|l| l.forward_down(id))
             && !self.replicator().is_some_and(|r| r.peer_down(id))
+    }
+
+    /// SWIM sees `id` as `Alive`, or the node has no failure detector.
+    pub fn sees_alive(&self, id: NodeId) -> bool {
+        self.membership()
+            .is_none_or(|m| m.liveness(id) == Some(discus_wire::Liveness::Alive))
     }
 
     /// Attach the gossip membership. Only the first call has an effect.

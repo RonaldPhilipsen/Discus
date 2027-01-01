@@ -16,7 +16,7 @@ mod hints;
 mod queue;
 pub mod repair;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -48,6 +48,29 @@ const TICK: Duration = Duration::from_secs(1);
 /// would carry one key. Each yield lets the other ready tasks run first, so their writes join the
 /// batch. A timer would wait at least 1 ms.
 const SEND_YIELDS: usize = 2;
+/// The most keys that [`Settle::confirmed`] keeps. A key past the cap is confirmed again by each
+/// write.
+const CONFIRMED_KEYS: usize = 1 << 16;
+
+/// One epoch change that removed members, until the reconciliation of this node for it ends.
+/// This node became the primary of the keys whose primary is in `gone`.
+struct Promotion {
+    old: Arc<Epoch>,
+    new: discus_placement::EpochId,
+    gone: BTreeSet<NodeId>,
+    started: Instant,
+}
+
+/// The keys that this node took over as primary and whose newest copy can still be on another
+/// node (spec section 8.3).
+#[derive(Default)]
+struct Settle {
+    promotions: Vec<Promotion>,
+    /// The keys that a write confirmed with every source since `generation` changed.
+    confirmed: HashSet<DbKey>,
+    /// Changes with every new promotion and every new incoming handoff: each one adds sources.
+    generation: u64,
+}
 
 /// The replication settings from the flags.
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +170,10 @@ pub struct Replicator {
     /// Lock order: the epoch lock comes first. Code that holds this lock never reads the
     /// epochs and never drops an `EpochPin`, because a pin takes the epoch lock on drop.
     handoff: Mutex<handoff::State>,
+    /// Lock order: after the epoch lock and `handoff`.
+    settle: Mutex<Settle>,
+    /// The promotions in `settle`, so a write skips the lock while there is none.
+    promoting: AtomicUsize,
     scan_wake: tokio::sync::Notify,
     scans: AtomicU64,
     ready: AtomicBool,
@@ -178,6 +205,8 @@ impl Replicator {
             started: Instant::now(),
             stop: CancellationToken::new(),
             handoff: Mutex::new(handoff::State::default()),
+            settle: Mutex::new(Settle::default()),
+            promoting: AtomicUsize::new(0),
             scan_wake: tokio::sync::Notify::new(),
             scans: AtomicU64::new(0),
             ready: AtomicBool::new(false),
@@ -271,6 +300,7 @@ impl Replicator {
         if let Some(node) = self.node.upgrade() {
             let current = node.epochs().current().clone();
             self.prune_handoffs(&current);
+            self.prune_promotions();
             self.probe_sources(&node);
         }
     }
@@ -316,10 +346,31 @@ impl Replicator {
         mut pin: impl FnMut() -> Option<crate::node::EpochPin>,
     ) {
         self.adoptions.fetch_add(1, Ordering::SeqCst);
-        if !self.settings.handoff {
+        let gone = digest::removed(old, new);
+        let promoted = !gone.is_empty() && new.member(self.id).is_some();
+        if !self.settings.handoff && !promoted {
             return;
         }
-        let (outgoing, incoming) = handoff::changes(old, new, self.id, self.settings.rf);
+        let (outgoing, incoming) = if self.settings.handoff {
+            handoff::changes(old, new, self.id, self.settings.rf)
+        } else {
+            (None, None)
+        };
+        if promoted || incoming.is_some() {
+            let mut settle = self.settle.lock();
+            settle.generation += 1;
+            settle.confirmed.clear();
+            if promoted {
+                settle.promotions.push(Promotion {
+                    old: old.clone(),
+                    new: new.id(),
+                    gone,
+                    started: Instant::now(),
+                });
+                self.promoting
+                    .store(settle.promotions.len(), Ordering::Release);
+            }
+        }
         let mut st = self.handoff.lock();
         if let Some(gained) = outgoing {
             if let Some(pin) = pin() {
@@ -344,10 +395,97 @@ impl Replicator {
         }
     }
 
-    /// Forget every handoff, after the history was replaced.
+    /// Forget every handoff and promotion, after the history was replaced.
     pub fn reset_handoffs(&self) {
         let dropped = std::mem::take(&mut *self.handoff.lock());
         drop(dropped);
+        let mut settle = self.settle.lock();
+        *settle = Settle {
+            generation: settle.generation + 1,
+            ..Settle::default()
+        };
+        self.promoting.store(0, Ordering::Release);
+    }
+
+    /// The reconciliation of the change from `old` to `new` ended.
+    pub(crate) fn promotion_done(
+        &self,
+        old: discus_placement::EpochId,
+        new: discus_placement::EpochId,
+    ) {
+        let mut settle = self.settle.lock();
+        settle
+            .promotions
+            .retain(|p| !(p.old.id() == old && p.new == new));
+        self.promoting
+            .store(settle.promotions.len(), Ordering::Release);
+    }
+
+    /// Give up on promotions older than the handoff timeout, and forget the confirmed keys once
+    /// nothing is pending.
+    fn prune_promotions(&self) {
+        let pending = self.handoff_pending();
+        let mut settle = self.settle.lock();
+        let timeout = self.settings.handoff_timeout;
+        settle.promotions.retain(|p| p.started.elapsed() < timeout);
+        self.promoting
+            .store(settle.promotions.len(), Ordering::Release);
+        if settle.promotions.is_empty() && !pending {
+            settle.confirmed = HashSet::new();
+        }
+    }
+
+    /// The nodes that can hold a newer copy of `key` than this node, which is its primary and
+    /// took it over in an epoch change that has not settled. `None` when there is none, or when a
+    /// write already confirmed the key with them. The second value goes back to
+    /// [`Self::confirmed`].
+    ///
+    /// The sources of a key from an incomplete handoff are the old owners that have not finished
+    /// their scan. The sources of a key whose primary left are the other owners, and the members
+    /// that left `NORMAL` while they stay in the epoch: a draining primary holds the newest copy.
+    pub fn takeover_sources(
+        &self,
+        node: &Node,
+        db: u32,
+        key: &Bytes,
+        owners: &[NodeId],
+    ) -> Option<(Vec<NodeId>, u64)> {
+        if owners.first() != Some(&self.id) {
+            return None;
+        }
+        let promoting = self.promoting.load(Ordering::Acquire) > 0;
+        let mut sources = self.fallback_sources(node, key);
+        if !promoting && sources.is_empty() {
+            return None;
+        }
+        let current = promoting.then(|| node.current_epoch());
+        let settle = self.settle.lock();
+        if let Some(current) = current {
+            for p in &settle.promotions {
+                if !p.old.primary(key).is_some_and(|o| p.gone.contains(&o)) {
+                    continue;
+                }
+                let left = p.gone.iter().filter(|g| current.member(**g).is_some());
+                for o in owners[1..].iter().chain(left) {
+                    if *o != self.id && !sources.contains(o) {
+                        sources.push(*o);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() || settle.confirmed.contains(&(db, &key[..]) as &dyn AsDbKey) {
+            return None;
+        }
+        Some((sources, settle.generation))
+    }
+
+    /// Every source of [`Self::takeover_sources`] answered for `key`. `generation` is the value
+    /// that came with the sources. If a change added sources since, the key is not recorded.
+    pub fn confirmed(&self, db: u32, key: &Bytes, generation: u64) {
+        let mut settle = self.settle.lock();
+        if settle.generation == generation && settle.confirmed.len() < CONFIRMED_KEYS {
+            settle.confirmed.insert(DbKey::new(db, key.clone()));
+        }
     }
 
     fn prune_handoffs(&self, current: &Epoch) {
@@ -841,7 +979,14 @@ impl Replicator {
             .retain(|p, _| current.member(*p).is_some());
         if !digest::removed(old, new).is_empty() && new.member(self.id).is_some() {
             if let Some(node) = self.node.upgrade() {
-                tokio::spawn(digest::reconcile(node, old.clone(), new.clone()));
+                let (old, new) = (old.clone(), new.clone());
+                tokio::spawn(async move {
+                    let ids = (old.id(), new.id());
+                    digest::reconcile(node.clone(), old, new).await;
+                    if let Some(r) = node.replicator() {
+                        r.promotion_done(ids.0, ids.1);
+                    }
+                });
             }
         }
     }

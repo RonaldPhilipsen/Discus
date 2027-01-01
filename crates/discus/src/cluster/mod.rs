@@ -584,6 +584,10 @@ fn track_here(node: &Node, db: u32, key: &[u8], reply: &mut Reply) {
 /// while a handoff toward it is incomplete, first asks the other owners (read repair, spec
 /// sections 5.2 and 8.2). `owners` are the current owners of the key. With `track`, the reply
 /// carries `observed` and `settled`.
+///
+/// A write that builds on the stored value first confirms a key that this node took over as
+/// primary and that has not settled (spec section 8.3). If a source that can hold a
+/// newer copy does not answer, the write returns `-TRYAGAIN` and changes nothing.
 pub fn serve_here(
     node: &Arc<Node>,
     spec: &'static CommandSpec,
@@ -593,14 +597,31 @@ pub fn serve_here(
     owners: &[NodeId],
     track: bool,
 ) -> Dispatch {
-    let sources = crate::replication::repair::sources(node, db, &cmd[1], write, owners);
+    use crate::replication::repair;
+    if write && !repair::overwrites(&cmd) {
+        let takeover = node
+            .replicator()
+            .and_then(|r| r.takeover_sources(node, db, &cmd[1], owners));
+        let Some((sources, generation)) = takeover else {
+            return local_tracked(node, spec, db, cmd, track);
+        };
+        let node = node.clone();
+        let key = cmd[1].clone();
+        return Dispatch::Pending(Box::pin(async move {
+            if !repair::confirm(&node, db, &key, sources, generation).await {
+                return Reply::try_again();
+            }
+            local_tracked(&node, spec, db, cmd, track).finish().await
+        }));
+    }
+    let sources = repair::sources(node, db, &cmd[1], write, owners);
     if sources.is_empty() {
         return local_tracked(node, spec, db, cmd, track);
     }
     let node = node.clone();
     let key = cmd[1].clone();
     Dispatch::Pending(Box::pin(async move {
-        crate::replication::repair::fetch(&node, db, &key, sources).await;
+        repair::fetch(&node, db, &key, sources).await;
         local_tracked(&node, spec, db, cmd, track).finish().await
     }))
 }
