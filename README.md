@@ -160,6 +160,9 @@ Each release publishes a container image and a Helm chart:
 - The image `ghcr.io/ronaldphilipsen/discus:<version>-pyroscope`, with the CPU profiler.
 - The chart `oci://ghcr.io/ronaldphilipsen/charts/discus`, with the same version as the image.
 
+A copy of the images is also on `atcr.io/rphilipsen.nl/discus`, and a copy of the chart on
+`atcr.io/rphilipsen.nl/charts/discus`; a pull from there needs an AT Protocol login.
+
 The [releases page](https://github.com/RonaldPhilipsen/discus/releases) lists the versions.
 
 The images and the chart are signed with the key in [cosign.pub](cosign.pub), and the signatures

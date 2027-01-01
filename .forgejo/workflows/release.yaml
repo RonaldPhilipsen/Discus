@@ -7,6 +7,7 @@
 #   GH_RELEASE_TOKEN    GitHub token (fine-grained) for Discus: contents, read and write
 #   COSIGN_PRIVATE_KEY  the private key that signs the images and the chart
 #   COSIGN_PASSWORD     the password of that key
+#   ATCR_APP_PASSWORD   optional, app password for the copy on atcr.io
 name: Release
 
 on:
@@ -189,6 +190,48 @@ jobs:
           cosign verify-attestation --key cosign.pub --type slsaprovenance1 "$IMAGE@$DIGEST" > /dev/null
           cosign verify-attestation --key cosign.pub --type spdxjson "$IMAGE@$DIGEST" > /dev/null
 
+      # A second copy for the AT Protocol registry atcr.io. The service is
+      # young, so a failure here must never stop a release.
+      # A run step, because the runner clones a remote action before the job,
+      # and a failed clone stops the job.
+      - name: Install oras
+        continue-on-error: true
+        env:
+          ORAS_VERSION: 1.4.0
+          ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+        run: |
+          dir="$RUNNER_TEMP/oras"
+          mkdir -p "$dir"
+          curl -fsSL --max-time 120 -o "$dir/oras.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  $dir/oras.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/oras.tar.gz" -C "$dir" oras
+
+      - name: Copy the image to atcr.io
+        continue-on-error: true
+        env:
+          ATCR_APP_PASSWORD: ${{ secrets.ATCR_APP_PASSWORD }}
+          SOURCE: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          TARGET: atcr.io/rphilipsen.nl/discus:${{ needs.version.outputs.version }}${{ matrix.suffix }}
+        run: |
+          oras="$RUNNER_TEMP/oras/oras"
+          if [ ! -x "$oras" ]; then
+            echo "::warning::oras is not installed. No copy to $TARGET."
+            exit 0
+          fi
+          if [ -z "$ATCR_APP_PASSWORD" ]; then
+            echo "::warning::The secret ATCR_APP_PASSWORD is not set. No copy to atcr.io."
+            exit 0
+          fi
+          if ! echo "$ATCR_APP_PASSWORD" | timeout 60 "$oras" login atcr.io --username rphilipsen.nl --password-stdin; then
+            echo "::warning::The login to atcr.io failed. No copy to $TARGET."
+            exit 1
+          fi
+          if ! timeout 600 "$oras" cp -r "$SOURCE" "$TARGET"; then
+            echo "::warning::The copy to $TARGET failed."
+            exit 1
+          fi
+
   chart:
     name: Package and push Helm chart
     needs: [version, image]
@@ -229,6 +272,48 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "ghcr.io/ronaldphilipsen/charts/discus@$DIGEST"
+
+      # A second copy for the AT Protocol registry atcr.io. The service is
+      # young, so a failure here must never stop a release.
+      # A run step, because the runner clones a remote action before the job,
+      # and a failed clone stops the job.
+      - name: Install oras
+        continue-on-error: true
+        env:
+          ORAS_VERSION: 1.4.0
+          ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+        run: |
+          dir="$RUNNER_TEMP/oras"
+          mkdir -p "$dir"
+          curl -fsSL --max-time 120 -o "$dir/oras.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  $dir/oras.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/oras.tar.gz" -C "$dir" oras
+
+      - name: Copy the chart to atcr.io
+        continue-on-error: true
+        env:
+          ATCR_APP_PASSWORD: ${{ secrets.ATCR_APP_PASSWORD }}
+          SOURCE: ghcr.io/ronaldphilipsen/charts/discus@${{ steps.push.outputs.digest }}
+          TARGET: atcr.io/rphilipsen.nl/charts/discus:${{ needs.version.outputs.version }}
+        run: |
+          oras="$RUNNER_TEMP/oras/oras"
+          if [ ! -x "$oras" ]; then
+            echo "::warning::oras is not installed. No copy to $TARGET."
+            exit 0
+          fi
+          if [ -z "$ATCR_APP_PASSWORD" ]; then
+            echo "::warning::The secret ATCR_APP_PASSWORD is not set. No copy to atcr.io."
+            exit 0
+          fi
+          if ! echo "$ATCR_APP_PASSWORD" | timeout 60 "$oras" login atcr.io --username rphilipsen.nl --password-stdin; then
+            echo "::warning::The login to atcr.io failed. No copy to $TARGET."
+            exit 1
+          fi
+          if ! timeout 600 "$oras" cp -r "$SOURCE" "$TARGET"; then
+            echo "::warning::The copy to $TARGET failed."
+            exit 1
+          fi
 
   release:
     name: Create release
